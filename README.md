@@ -9,7 +9,7 @@
 [![Runtime](https://img.shields.io/badge/runtime-native%20Swift%20%2B%20Go-orange)](#architecture)
 [![Dependencies](https://img.shields.io/badge/dependencies-zero%20external%20packages-brightgreen)](#build-from-source)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
-[![Download](https://img.shields.io/badge/Release-v1.1.0-0071e3)](https://github.com/wmyung/tailime/releases/tag/v1.1.0)
+[![Download](https://img.shields.io/badge/Release-v1.1.1-0071e3)](https://github.com/wmyung/tailime/releases/tag/v1.1.1)
 
 ---
 
@@ -22,23 +22,23 @@ Install `TailIME` on both machines (macOS or Windows), pair in 10 seconds with a
 
 ---
 
-## Direct Download (`v1.1.0`)
+## Direct Download (`v1.1.1`)
 
 ### macOS (Universal `arm64` + `x86_64`)
-- **Installer (`.pkg`):** **[TailIME-1.1.0-macos.pkg](https://github.com/wmyung/tailime/releases/download/v1.1.0/TailIME-1.1.0-macos.pkg)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.0/TailIME-1.1.0-macos.pkg.sha256))
-- **Disk Image (`.dmg`):** **[TailIME-1.1.0-macos.dmg](https://github.com/wmyung/tailime/releases/download/v1.1.0/TailIME-1.1.0-macos.dmg)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.0/TailIME-1.1.0-macos.dmg.sha256))
-- **Portable Archive (`.zip`):** **[TailIME-1.1.0-macos.zip](https://github.com/wmyung/tailime/releases/download/v1.1.0/TailIME-1.1.0-macos.zip)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.0/TailIME-1.1.0-macos.zip.sha256))
+- **Installer (`.pkg`):** **[TailIME-1.1.1-macos.pkg](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-macos.pkg)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-macos.pkg.sha256))
+- **Disk Image (`.dmg`):** **[TailIME-1.1.1-macos.dmg](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-macos.dmg)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-macos.dmg.sha256))
+- **Portable Archive (`.zip`):** **[TailIME-1.1.1-macos.zip](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-macos.zip)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-macos.zip.sha256))
 
 ```bash
-unzip TailIME-1.1.0-macos.zip
-cd TailIME-1.1.0
+unzip TailIME-1.1.1-macos.zip
+cd TailIME-1.1.1
 ./install.sh --link-cli
 ```
 
 ### Windows 10 / 11 (`x64`)
-- **GUI Installer (`.exe`):** **[TailIME-1.1.0-windows-x64-setup.exe](https://github.com/wmyung/tailime/releases/download/v1.1.0/TailIME-1.1.0-windows-x64-setup.exe)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.0/TailIME-1.1.0-windows-x64-setup.exe.sha256))
+- **GUI Installer (`.exe`):** **[TailIME-1.1.1-windows-x64-setup.exe](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-windows-x64-setup.exe)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-windows-x64-setup.exe.sha256))
   - Installs to `%LOCALAPPDATA%\TailIME\`, adds Start Menu shortcut, auto-start, Installed Apps uninstall entry, User `PATH` (`tailime-ctl.exe`), and offers a scoped Windows Defender Firewall rule (UDP `39418` restricted to Tailscale `100.64.0.0/10` and `fd7a:115c:a1e0::/48` only).
-- **Portable Archive (`.zip`):** **[TailIME-1.1.0-windows-x64.zip](https://github.com/wmyung/tailime/releases/download/v1.1.0/TailIME-1.1.0-windows-x64.zip)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.0/TailIME-1.1.0-windows-x64.zip.sha256))
+- **Portable Archive (`.zip`):** **[TailIME-1.1.1-windows-x64.zip](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-windows-x64.zip)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-windows-x64.zip.sha256))
 
 ```powershell
 # PowerShell install from portable ZIP (removes Mark-of-the-Web automatically)
@@ -88,7 +88,7 @@ Remote desktop keystreams (TCP/QUIC) and out-of-band UDP packets travel differen
 ```mermaid
 flowchart LR
     K["Local Keyboard / Karabiner<br/>(F18, F19, Ctrl+Space, Lang1, Right Cmd)"] --> HT["HID CGEventTap<br/>(.cghidEventTap, dedicated thread)"]
-    HT -->|"Local app focused"| LE["LocalSwitchEngine<br/>TextInputSwitcher warm-up + atomic pulse + TSM fallback"]
+    HT -->|"Local app focused"| LE["LocalSwitchEngine<br/>Direct TSM IPC primary + TIS/pulse fallback"]
     HT -->|"Remote viewer focused<br/>(RustDesk / Screen Sharing / VNC)"| RC["RemoteCoordinator<br/>Auto-ABC Lock + 4-Tier Session Resolver"]
     RC -->|"In-Band Carrier (F16/F17)<br/>exact keystream order"| RD["Remote Desktop Stream"]
     RC -->|"Tailscale UDP :39418<br/>X25519 + HMAC-SHA256"| TS["Tailscale WireGuard (utun)"]
@@ -111,8 +111,8 @@ flowchart LR
 
 ### 1. Install on Both Machines (macOS & Windows)
 
-- **macOS:** Run **[TailIME-1.1.0-macos.pkg](https://github.com/wmyung/tailime/releases/download/v1.1.0/TailIME-1.1.0-macos.pkg)**, drag from **[TailIME-1.1.0-macos.dmg](https://github.com/wmyung/tailime/releases/download/v1.1.0/TailIME-1.1.0-macos.dmg)**, or run `./install.sh --link-cli` from `TailIME-1.1.0-macos.zip`, then grant **Accessibility** permission under **System Settings → Privacy & Security → Accessibility → TailIME**.
-- **Windows 10/11:** Run **[TailIME-1.1.0-windows-x64-setup.exe](https://github.com/wmyung/tailime/releases/download/v1.1.0/TailIME-1.1.0-windows-x64-setup.exe)** (or `powershell -ExecutionPolicy Bypass -File .\install.ps1 -AddFirewall` from the portable ZIP) and approve the Tailscale-scoped UDP `39418` firewall rule when prompted.
+- **macOS:** Run **[TailIME-1.1.1-macos.pkg](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-macos.pkg)**, drag from **[TailIME-1.1.1-macos.dmg](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-macos.dmg)**, or run `./install.sh --link-cli` from `TailIME-1.1.1-macos.zip`, then grant **Accessibility** permission under **System Settings → Privacy & Security → Accessibility → TailIME**.
+- **Windows 10/11:** Run **[TailIME-1.1.1-windows-x64-setup.exe](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-windows-x64-setup.exe)** (or `powershell -ExecutionPolicy Bypass -File .\install.ps1 -AddFirewall` from the portable ZIP) and approve the Tailscale-scoped UDP `39418` firewall rule when prompted.
 
 > **Developer Tip (Keep Accessibility Permission Across Rebuilds):** Run `./scripts/setup-local-cert.sh` once to create a local code-signing certificate in your Login Keychain, then build with `CODESIGN_IDENTITY="TailIME Local Signing" ./scripts/package-dist.sh`.
 
@@ -196,7 +196,7 @@ tailime-ctl quit                            # Quit TailIME cleanly
 
 ### 5. Korean characters split into uncomposed Jamo (`ㄹㅣㄷㅡㅁㅣㅇㅔ`) on the remote Mac
 - **macOS `KoreanIM` (`KIM_Extension`) focus mismatch (seen in Electron / Chromium apps):** macOS 2-Set Korean combines a keyboard layout (`2SetHangul`) with the `KoreanIM` composition server (`KIM_Extension`). If a floating window on the remote Mac (such as RustDesk's incoming connection bar `RustDesk --cm`) briefly takes key focus during a language switch, `TextInputSwitcher` can hit a `target app and typing focus mismatch` — leaving the target Electron/Chromium app (VS Code, Antigravity, Slack, Chrome) on raw `2SetHangul` without `KIM_Extension` attached.
-  - **Built-in mitigation (`v1.0.2+`):** When `CPSGetKeyFocusProcess` and `frontmostApplication` PIDs differ during Korean activation, `TailIME` routes directly through `TSMDirectBridge` off the main thread to both candidate PIDs (with a 25ms TIS verification check); on the standard hotkey-pulse path, the fallback verification window is raised to 150ms to accommodate cold `TextInputSwitcher` wakeups.
+  - **Built-in fix (`v1.1.1+`):** `TailIME` now uses **direct per-process TSM Mach IPC (`com.apple.tsm.portname`, message ID 7)** as its **primary** switching path (`~4–9 ms`) whenever available, completely bypassing `TextInputSwitcher`'s `target app and typing focus mismatch` state (where global TIS flips to `2SetKorean` while `KIM_Extension` never activates). Incoming remote Korean switches and `tailime-ctl set ko` also resync via direct TSM even if global TIS already reports Korean, rapid toggles alternate deterministically via `InputSwitchPathPolicy`, non-TSM apps retain `TISSelectInputSource` + pulse safety fallback, and the floating HUD panel explicitly rejects key/main focus.
   - **Quick recovery:** If an existing session is already stuck on uncomposed Jamo, try pressing `Cmd+Tab` away and back (or clicking another window and back into the text box), or toggling Korean/English once to re-attach `KIM_Extension`. Minimizing RustDesk's floating incoming-connection window (`--cm`) on the remote Mac can also help reduce focus conflicts.
 - **RustDesk keyboard mode:** In **Translate mode**, RustDesk may inject characters via `CGEventKeyboardSetUnicodeString`, which can bypass macOS `KoreanIM` syllable composition. Switch RustDesk's toolbar keyboard icon to **Map mode** (and if needed, try toggling macOS **Input Source 1 / 2** in the same menu) while keeping TailIME's **Auto-English (ABC) lock on remote focus** enabled.
 
@@ -229,7 +229,7 @@ Or open **Menu Bar / System Tray → 진단 및 실시간 키 테스트... / 설
 git clone https://github.com/wmyung/tailime.git
 cd tailime
 
-# Run all 24 macOS Swift tests & Go Windows core/coordinator tests
+# Run all 25 macOS Swift tests & Go Windows core/coordinator tests
 swift run tailime-test
 (cd windows && go test ./...)
 
@@ -238,8 +238,8 @@ swift run tailime-test
 ```
 
 Outputs are written to `dist/`:
-- `dist/TailIME-1.1.0-macos.pkg`, `dist/TailIME-1.1.0-macos.dmg`, `dist/TailIME-1.1.0-macos.zip`
-- `dist/TailIME-1.1.0-windows-x64-setup.exe`, `dist/TailIME-1.1.0-windows-x64.zip`
+- `dist/TailIME-1.1.1-macos.pkg`, `dist/TailIME-1.1.1-macos.dmg`, `dist/TailIME-1.1.1-macos.zip`
+- `dist/TailIME-1.1.1-windows-x64-setup.exe`, `dist/TailIME-1.1.1-windows-x64.zip`
 
 ---
 

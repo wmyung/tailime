@@ -706,6 +706,171 @@ runTest("SwitchGenerationTracker prevents stale async IPC from inverting latest 
     try expectEqual(tracker.canShortCircuitAlreadyAtTarget(true), true)
 }
 
+runTest("InputSwitchPathPolicy prefers direct TSM over fragile TextInputSwitcher pulse and alternates rapid toggles") {
+    // Whenever direct TSM is available, always use directTSM (even with 2 sources + hotkey enabled)
+    // to bypass macOS TextInputSwitcher target-app vs typing-focus mismatch on Electron/ViewBridge apps.
+    try expectEqual(
+        InputSwitchPathPolicy.primaryPath(
+            directTSMAvailable: true,
+            allowHotkeyPulse: true,
+            hadInFlightDirect: false,
+            enabledSourceCount: 2,
+            hasPreferredPulseHotkey: true
+        ),
+        .directTSM
+    )
+    try expectEqual(
+        InputSwitchPathPolicy.primaryPath(
+            directTSMAvailable: true,
+            allowHotkeyPulse: false,
+            hadInFlightDirect: false,
+            enabledSourceCount: 2,
+            hasPreferredPulseHotkey: true
+        ),
+        .directTSM
+    )
+    // Only fall back to hotkeyPulse when direct TSM symbols are unavailable and all pulse preconditions hold.
+    try expectEqual(
+        InputSwitchPathPolicy.primaryPath(
+            directTSMAvailable: false,
+            allowHotkeyPulse: true,
+            hadInFlightDirect: false,
+            enabledSourceCount: 2,
+            hasPreferredPulseHotkey: true
+        ),
+        .hotkeyPulse
+    )
+    try expectEqual(
+        InputSwitchPathPolicy.primaryPath(
+            directTSMAvailable: false,
+            allowHotkeyPulse: true,
+            hadInFlightDirect: true,
+            enabledSourceCount: 2,
+            hasPreferredPulseHotkey: true
+        ),
+        .directTSM
+    )
+    try expectEqual(
+        InputSwitchPathPolicy.primaryPath(
+            directTSMAvailable: false,
+            allowHotkeyPulse: true,
+            hadInFlightDirect: false,
+            enabledSourceCount: 3,
+            hasPreferredPulseHotkey: true
+        ),
+        .directTSM
+    )
+    // Never pick relative hotkeyPulse when alreadyAtTarget is true (prevents Korean -> English inversion).
+    try expectEqual(
+        InputSwitchPathPolicy.primaryPath(
+            directTSMAvailable: false,
+            allowHotkeyPulse: true,
+            hadInFlightDirect: false,
+            enabledSourceCount: 2,
+            hasPreferredPulseHotkey: true,
+            alreadyAtTarget: true
+        ),
+        .directTSM
+    )
+    try expectEqual(
+        InputSwitchPathPolicy.shouldForceDirectResync(forceDirectWhenAtTarget: true, directTSMAvailable: true),
+        true
+    )
+    try expectEqual(
+        InputSwitchPathPolicy.shouldForceDirectResync(forceDirectWhenAtTarget: true, directTSMAvailable: false),
+        false
+    )
+    try expectEqual(
+        InputSwitchPathPolicy.shouldForceDirectResync(forceDirectWhenAtTarget: false, directTSMAvailable: true),
+        false
+    )
+
+    // Rapid toggle alternation uses in-flight pendingTarget before stale OS-reported language.
+    try expectEqual(
+        InputSwitchPathPolicy.nextToggleLanguage(pendingTarget: nil, currentReported: .english),
+        .korean
+    )
+    try expectEqual(
+        InputSwitchPathPolicy.nextToggleLanguage(pendingTarget: nil, currentReported: .korean),
+        .english
+    )
+    try expectEqual(
+        InputSwitchPathPolicy.nextToggleLanguage(pendingTarget: .korean, currentReported: .english),
+        .english
+    )
+    try expectEqual(
+        InputSwitchPathPolicy.nextToggleLanguage(pendingTarget: .english, currentReported: .korean),
+        .korean
+    )
+
+    // Global TIS notifications must NOT resolve a pending switch while direct TSM IPC is still in-flight.
+    try expectEqual(
+        InputSwitchPathPolicy.shouldCompleteOnSystemNotification(
+            requiresDirectIPCCompletion: true,
+            pendingTarget: .korean,
+            reportedLanguage: .korean
+        ),
+        false
+    )
+    try expectEqual(
+        InputSwitchPathPolicy.shouldCompleteOnSystemNotification(
+            requiresDirectIPCCompletion: true,
+            pendingTarget: nil,
+            reportedLanguage: .english
+        ),
+        false
+    )
+    try expectEqual(
+        InputSwitchPathPolicy.shouldCompleteOnSystemNotification(
+            requiresDirectIPCCompletion: false,
+            pendingTarget: .korean,
+            reportedLanguage: .korean
+        ),
+        true
+    )
+    try expectEqual(
+        InputSwitchPathPolicy.shouldCompleteOnSystemNotification(
+            requiresDirectIPCCompletion: false,
+            pendingTarget: .korean,
+            reportedLanguage: .english
+        ),
+        false
+    )
+    try expectEqual(
+        InputSwitchPathPolicy.shouldCompleteOnSystemNotification(
+            requiresDirectIPCCompletion: false,
+            pendingTarget: nil,
+            reportedLanguage: .english
+        ),
+        true
+    )
+
+    // Uncompleted synthetic hotkey pulse must prevent alreadyAtTarget short-circuiting.
+    let pulseTracker = SwitchGenerationTracker()
+    try expectEqual(pulseTracker.canShortCircuitAlreadyAtTarget(true, hadPostedPulse: false), true)
+    try expectEqual(pulseTracker.canShortCircuitAlreadyAtTarget(true, hadPostedPulse: true), false)
+
+    // CarrierHoldGateTracker: matching: 0 must NEVER clear or flush a newer carrier HoldGate!
+    var holdTracker = CarrierHoldGateTracker()
+    holdTracker.record(5)
+    try expectEqual(holdTracker.pendingGeneration, 5)
+    holdTracker.record(0)
+    try expectEqual(holdTracker.pendingGeneration, 5)
+    try expectEqual(holdTracker.consumeGenerationToFlush(matching: 0), nil)
+    try expectEqual(holdTracker.pendingGeneration, 5)
+    // Flushing an older explicit generation preserves the newer pendingGeneration.
+    try expectEqual(holdTracker.consumeGenerationToFlush(matching: 2), 2)
+    try expectEqual(holdTracker.pendingGeneration, 5)
+    // Flushing nil consumes and clears the active pendingGeneration once.
+    try expectEqual(holdTracker.consumeGenerationToFlush(matching: nil), 5)
+    try expectEqual(holdTracker.pendingGeneration, 0)
+    try expectEqual(holdTracker.consumeGenerationToFlush(matching: nil), nil)
+    // Flushing the active generation explicitly clears it too.
+    holdTracker.record(9)
+    try expectEqual(holdTracker.consumeGenerationToFlush(matching: 9), 9)
+    try expectEqual(holdTracker.pendingGeneration, 0)
+}
+
 // MARK: - 4. Remote Resolver, Tailscale, SocketInspector & CSystemBridge
 
 print("\nSuite 4: Remote Resolver, Tailscale, Sockets & Live CSystemBridge")

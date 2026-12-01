@@ -1,6 +1,11 @@
 import AppKit
 import TailIMECore
 
+private final class TailIMENonKeyFloatingPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
 /// Non-activating floating mini HUD panel shown briefly when switching languages on a remote Mac
 /// (or optionally locally). Never steals keyboard focus from RustDesk or any active window.
 final class HUDPanelController {
@@ -10,6 +15,7 @@ final class HUDPanelController {
     private let titleLabel = NSTextField(labelWithString: "")
     private let detailLabel = NSTextField(labelWithString: "")
     private var hideWork: DispatchWorkItem?
+    private var presentationGeneration: UInt64 = 0
 
     func showRemoteSwitch(hostName: String, language: InputLanguage?, rttMs: Double?, isFallback: Bool) {
         let badge: String
@@ -57,6 +63,8 @@ final class HUDPanelController {
 
             self.positionPanel(panel)
             self.hideWork?.cancel()
+            self.presentationGeneration &+= 1
+            let gen = self.presentationGeneration
 
             panel.alphaValue = 0.0
             panel.orderFrontRegardless()
@@ -66,11 +74,12 @@ final class HUDPanelController {
             }
 
             let work = DispatchWorkItem { [weak self] in
-                guard let self, let panel = self.panel else { return }
+                guard let self, self.presentationGeneration == gen, let panel = self.panel else { return }
                 NSAnimationContext.runAnimationGroup({ ctx in
                     ctx.duration = 0.22
                     panel.animator().alphaValue = 0.0
-                }, completionHandler: {
+                }, completionHandler: { [weak self] in
+                    guard let self, self.presentationGeneration == gen else { return }
                     if panel.alphaValue < 0.05 {
                         panel.orderOut(nil)
                     }
@@ -86,7 +95,7 @@ final class HUDPanelController {
 
         let width: CGFloat = 236
         let height: CGFloat = 54
-        let panel = NSPanel(
+        let panel = TailIMENonKeyFloatingPanel(
             contentRect: NSRect(x: 0, y: 0, width: width, height: height),
             styleMask: [.nonactivatingPanel, .borderless],
             backing: .buffered,

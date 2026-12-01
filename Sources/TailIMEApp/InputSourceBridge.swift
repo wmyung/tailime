@@ -2,6 +2,7 @@ import AppKit
 import Carbon
 import CSystemBridge
 import Foundation
+import os
 import TailIMECore
 
 /// Background-only warm-up manager for `com.apple.TextInputSwitcher` (fixes macOS 26+ first-press drop
@@ -113,6 +114,12 @@ enum TSMDirectBridge {
         return pids
     }
 
+    /// Returns true when the private TSM per-process port symbols resolved successfully at runtime.
+    static var isAvailable: Bool {
+        sym("CFMessagePortCreatePerProcessRemote", RemotePortFn.self) != nil
+            && sym("_CreateFlattenedInputSource", FlattenFn.self) != nil
+    }
+
     /// Returns true when `CPSGetKeyFocusProcess` and `NSWorkspace.shared.frontmostApplication`
     /// report different PIDs (e.g. a floating `RustDesk --cm` connection bar over a frontmost
     /// Electron/Chromium app), which can cause `TextInputSwitcher` to log
@@ -126,8 +133,9 @@ enum TSMDirectBridge {
             return false
         }
         var reply: Unmanaged<CFData>?
+        // 20ms send + 40ms receive CFMessagePortSendRequest API timeouts (60ms IPC timeout budget per PID; typical reply 4-9ms).
         let status = CFMessagePortSendRequest(
-            port, 7, data, 0.04, 0.04, CFRunLoopMode.defaultMode.rawValue, &reply
+            port, 7, data, 0.02, 0.04, CFRunLoopMode.defaultMode.rawValue, &reply
         )
         guard status == kCFMessagePortSuccess else { return false }
 
@@ -140,38 +148,48 @@ enum TSMDirectBridge {
         return true
     }
 
+    enum DirectOutcome: Equatable {
+        case succeeded
+        case selfFocused
+        case failed
+    }
+
     /// Asynchronously asks the currently focused app(s) to switch directly to `source` via `com.apple.tsm.portname`.
     /// All Carbon/AppKit work (`TISInputSource`, `_CreateFlattenedInputSource`, `NSWorkspace`) executes on the
-    /// calling main thread, while the `CFMessagePortSendRequest` IPC runs off-main on a `.userInteractive` serial
-    /// queue with a tight 40ms timeout per PID. `isCurrent` is polled before each per-PID send so superseded
-    /// switches abort immediately instead of inverting a newer switch request.
+    /// calling main thread, while `CFMessagePortSendRequest` runs off-main on a `.userInteractive` serial queue
+    /// with a 20ms send + 40ms receive timeout (<= 60ms total) per PID. `isCurrent` is polled before each per-PID
+    /// send so not-yet-started sends for superseded or timed-out switches abort immediately.
     static func selectInFocusedAppAsync(
         _ source: TISInputSource,
         isCurrent: @escaping @Sendable () -> Bool,
-        completion: @escaping (Bool) -> Void
+        completion: @escaping (DirectOutcome) -> Void
     ) {
         guard let remotePort = sym("CFMessagePortCreatePerProcessRemote", RemotePortFn.self),
               let flatten = sym("_CreateFlattenedInputSource", FlattenFn.self) else {
-            completion(false)
+            completion(.failed)
             return
         }
 
-        let targetPIDs = candidateFocusPIDs()
-        guard !targetPIDs.isEmpty else {
-            completion(false)
+        let selfPID = getpid()
+        let allPIDs = candidateFocusPIDs()
+        let remotePIDs = allPIDs.filter { $0 != selfPID }
+        if remotePIDs.isEmpty {
+            // When TailIME itself is the focused process, skip remote Mach IPC to self and let
+            // caller invoke `TISSelectInputSource` directly on the main thread (works in-process).
+            completion(allPIDs.contains(selfPID) ? .selfFocused : .failed)
             return
         }
 
         var flatRef: Unmanaged<AnyObject>?
         guard flatten(source, &flatRef).boolValue,
               let flat = flatRef?.takeRetainedValue() else {
-            completion(false)
+            completion(.failed)
             return
         }
 
         let request = ["tsmInputSourceSelectedInpSrcKey": flat] as CFDictionary
         guard let cfData = CFPropertyListCreateData(nil, request, .xmlFormat_v1_0, 0, nil)?.takeRetainedValue() else {
-            completion(false)
+            completion(.failed)
             return
         }
         let payload = cfData as Data
@@ -179,14 +197,14 @@ enum TSMDirectBridge {
         ipcQueue.async {
             let bridged = payload as CFData
             var anySucceeded = false
-            for pid in targetPIDs {
+            for pid in remotePIDs {
                 guard isCurrent() else { break }
                 if sendSelectRequest(bridged, toPID: pid, remotePort: remotePort) {
                     anySucceeded = true
                 }
             }
             DispatchQueue.main.async {
-                completion(anySucceeded)
+                completion(anySucceeded ? .succeeded : .failed)
             }
         }
     }
@@ -201,14 +219,24 @@ struct InputSourceInfo: Equatable {
 
 /// Ultra-snappy local input source engine.
 /// Combines:
-/// 1. Native Symbolic Hotkey 60/61 atomic `keyDown+keyUp` pulse (`CGEventSource(.privateState)`) on local apps
-///    for zero-delay Hangul syllable commit & switching
-/// 2. Background `TextInputSwitcher` keep-warm on macOS 26+
-/// 3. Verification via `kTISNotifySelectedKeyboardInputSourceChanged` with automatic fallback to `TSMDirectBridge` / `TISSelectInputSource`
+/// 1. Direct per-process TSM Mach IPC (`TSMDirectBridge` -> `com.apple.tsm.portname`, message ID 7) as the primary
+///    switch path (~4-9ms), bypassing macOS `TextInputSwitcher`'s `target app and typing focus mismatch` bug
+/// 2. Deterministic rapid-toggle alternation (`InputSwitchPathPolicy`) and generation/timeout abort guards
+/// 3. Automatic `TISSelectInputSource` + `CGEventSource(.privateState)` hotkey pulse safety net for non-TSM apps,
+///    plus background `TextInputSwitcher` keep-warm on macOS 26+
 /// 4. Safe direct TIS/TSM switching (NEVER firing global hotkey pulses) when a Remote Desktop client is focused!
 final class LocalSwitchEngine {
     let syntheticMarker: Int64
     let switcherWaker = InputSwitcherWaker()
+
+    private struct PendingSwitch {
+        let gen: UInt64
+        let targetLang: InputLanguage?
+        var requiresDirectIPCCompletion: Bool
+        var postedPulse: Bool
+        let completion: ((InputSourceInfo?) -> Void)?
+        let onSuperseded: (() -> Void)?
+    }
 
     private var lastPulseAt: TimeInterval = 0
     private let minPulseInterval: TimeInterval = 0.025 // 25ms coalescing guard
@@ -216,7 +244,7 @@ final class LocalSwitchEngine {
     private var lastKoreanSourceID: String?
     private var lastEnglishSourceID: String?
     private var pendingVerificationWork: DispatchWorkItem?
-    private var pendingSwitchCompletion: (gen: UInt64, targetLang: InputLanguage?, completion: ((InputSourceInfo?) -> Void)?)?
+    private var pendingSwitchCompletion: PendingSwitch?
     private let generationTracker = SwitchGenerationTracker()
 
     var onInputSourceChanged: ((InputSourceInfo) -> Void)?
@@ -247,16 +275,41 @@ final class LocalSwitchEngine {
         }
     }
 
+    /// Cancels any active verification timer and clears the current pending switch,
+    /// invoking its `onSuperseded` callback so callers holding a HoldGate release it immediately.
+    private func supersedePendingSwitch() {
+        pendingVerificationWork?.cancel()
+        pendingVerificationWork = nil
+        let previous = pendingSwitchCompletion
+        pendingSwitchCompletion = nil
+        previous?.onSuperseded?()
+    }
+
+    /// Resolves the active pending switch for `gen` at most once, clearing `pendingSwitchCompletion`
+    /// and cancelling any scheduled verification timer before calling `completion`.
+    private func completePendingSwitch(expectedGeneration gen: UInt64, info: InputSourceInfo?) {
+        guard generationTracker.isCurrent(gen),
+              let pending = pendingSwitchCompletion,
+              pending.gen == gen else {
+            return
+        }
+        pendingSwitchCompletion = nil
+        pendingVerificationWork?.cancel()
+        pendingVerificationWork = nil
+        pending.completion?(info)
+    }
+
     private func handleSystemInputSourceNotification() {
         guard let info = currentInputSource() else { return }
         rememberSource(info)
         if let pending = pendingSwitchCompletion,
            generationTracker.isCurrent(pending.gen),
-           (pending.targetLang == nil || info.language == pending.targetLang) {
-            pendingSwitchCompletion = nil
-            pendingVerificationWork?.cancel()
-            pendingVerificationWork = nil
-            pending.completion?(info)
+           InputSwitchPathPolicy.shouldCompleteOnSystemNotification(
+               requiresDirectIPCCompletion: pending.requiresDirectIPCCompletion,
+               pendingTarget: pending.targetLang,
+               reportedLanguage: info.language
+           ) {
+            completePendingSwitch(expectedGeneration: pending.gen, info: info)
         }
         onInputSourceChanged?(info)
     }
@@ -287,20 +340,39 @@ final class LocalSwitchEngine {
     /// Toggles between Korean and English using the fastest reliable path for local typing.
     /// Must be invoked on main thread.
     @discardableResult
-    func toggleKoreanEnglish(allowHotkeyPulse: Bool = true, completion: ((InputSourceInfo?) -> Void)? = nil) -> InputLanguage {
+    func toggleKoreanEnglish(
+        allowHotkeyPulse: Bool = true,
+        onSuperseded: (() -> Void)? = nil,
+        completion: ((InputSourceInfo?) -> Void)? = nil
+    ) -> InputLanguage {
+        let pendingTarget: InputLanguage?
+        if let pending = pendingSwitchCompletion, generationTracker.isCurrent(pending.gen) {
+            pendingTarget = pending.targetLang
+        } else {
+            pendingTarget = nil
+        }
         let current = currentInputSource()
-        let targetLang: InputLanguage = (current?.language == .korean) ? .english : .korean
-        switchTo(language: targetLang, allowHotkeyPulse: allowHotkeyPulse, completion: completion)
+        let targetLang = InputSwitchPathPolicy.nextToggleLanguage(
+            pendingTarget: pendingTarget,
+            currentReported: current?.language
+        )
+        switchTo(
+            language: targetLang,
+            allowHotkeyPulse: allowHotkeyPulse,
+            onSuperseded: onSuperseded,
+            completion: completion
+        )
         return targetLang
     }
 
     /// Preserves macOS's exact native "previous input source" semantics when 3+ input sources are enabled
     /// and the user pressed their native macOS Symbolic Hotkey 60 locally — just firing on keyDown instead of keyUp!
-    func pulseNativePreviousSource(completion: ((InputSourceInfo?) -> Void)? = nil) {
+    func pulseNativePreviousSource(
+        onSuperseded: (() -> Void)? = nil,
+        completion: ((InputSourceInfo?) -> Void)? = nil
+    ) {
         let gen = generationTracker.advance()
-        pendingVerificationWork?.cancel()
-        pendingVerificationWork = nil
-        pendingSwitchCompletion = nil
+        supersedePendingSwitch()
 
         guard let hotkey = hotkeysSnapshot.preferredPulseHotkey else {
             completion?(currentInputSource())
@@ -309,13 +381,20 @@ final class LocalSwitchEngine {
         if !switcherWaker.isRunning {
             switcherWaker.checkAndWarmAsync(force: false)
         }
-        pendingSwitchCompletion = (gen, nil, completion)
-        _ = postSyntheticHotkeyPulse(hotkey)
+        pendingSwitchCompletion = PendingSwitch(
+            gen: gen,
+            targetLang: nil,
+            requiresDirectIPCCompletion: false,
+            postedPulse: false,
+            completion: completion,
+            onSuperseded: onSuperseded
+        )
+        if postSyntheticHotkeyPulse(hotkey) {
+            pendingSwitchCompletion?.postedPulse = true
+        }
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.generationTracker.isCurrent(gen) else { return }
-            let done = self.pendingSwitchCompletion?.completion
-            self.pendingSwitchCompletion = nil
-            done?(self.currentInputSource())
+            guard let self else { return }
+            self.completePendingSwitch(expectedGeneration: gen, info: self.currentInputSource())
         }
         pendingVerificationWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.035, execute: work)
@@ -324,20 +403,38 @@ final class LocalSwitchEngine {
     /// Deterministically switches to an absolute target language (`.korean` or `.english`).
     /// Never double-toggles when already on the target language, and always cancels any stale
     /// delayed verification from an earlier switch BEFORE returning.
+    ///
+    /// Prefers direct per-process TSM IPC (`TSMDirectBridge` -> `com.apple.tsm.portname`, msg ID 7)
+    /// over macOS `TextInputSwitcher` hotkey pulses (`F18` / `Ctrl+Space`) because direct TSM is both
+    /// 3-4x faster (4-9ms vs 20-35ms) and immune to macOS `TextInputSwitcher`'s persistent
+    /// `target app and typing focus mismatch` bug on Electron/Chromium/ViewBridge apps.
     func switchTo(
         language targetLang: InputLanguage,
         allowHotkeyPulse: Bool = true,
+        forceDirectWhenAtTarget: Bool = false,
+        onSuperseded: (() -> Void)? = nil,
         completion: ((InputSourceInfo?) -> Void)? = nil
     ) {
+        // Capture whether the previous pending switch had already posted an uncancellable synthetic
+        // hotkey pulse before invalidating it, so a rapid reverse toggle NEVER short-circuits before
+        // that in-flight pulse finishes settling.
+        let hadPostedPulse = (pendingSwitchCompletion?.postedPulse == true)
+
         // Always invalidate any earlier in-flight verification first so rapid toggling never reverts!
         let gen = generationTracker.advance()
-        pendingVerificationWork?.cancel()
-        pendingVerificationWork = nil
-        pendingSwitchCompletion = nil
+        supersedePendingSwitch()
 
         let current = currentInputSource()
         let hadInFlightDirect = generationTracker.hasInFlightDirectSwitch
-        if let current, generationTracker.canShortCircuitAlreadyAtTarget(current.language == targetLang) {
+        let directAvailable = TSMDirectBridge.isAvailable
+        let alreadyAtTarget = (current?.language == targetLang)
+        let shouldForceDirect = InputSwitchPathPolicy.shouldForceDirectResync(
+            forceDirectWhenAtTarget: forceDirectWhenAtTarget,
+            directTSMAvailable: directAvailable
+        )
+        if let current,
+           !shouldForceDirect,
+           generationTracker.canShortCircuitAlreadyAtTarget(alreadyAtTarget, hadPostedPulse: hadPostedPulse) {
             completion?(current)
             return
         }
@@ -348,42 +445,44 @@ final class LocalSwitchEngine {
         }
 
         let enabledList = selectableKeyboardTISSources()
-        // When key-focus PID differs from frontmostApplication PID (e.g., floating RustDesk --cm over Electron),
-        // TextInputSwitcher can hit "target app and typing focus mismatch" and fail to activate KIM_Extension.
-        // Also when an earlier direct TSM IPC is still in-flight, NEVER use a relative toggle pulse — queue a
-        // deterministic absolute TSM switch behind it on the same serial queue so final state matches latest request!
-        let focusMismatchForKorean = (targetLang == .korean) && TSMDirectBridge.hasFocusMismatch()
-        let useFastPulse = allowHotkeyPulse
-            && !hadInFlightDirect
-            && !focusMismatchForKorean
-            && enabledList.count == 2
-            && hotkeysSnapshot.preferredPulseHotkey != nil
+        let primaryPath = InputSwitchPathPolicy.primaryPath(
+            directTSMAvailable: directAvailable,
+            allowHotkeyPulse: allowHotkeyPulse,
+            hadInFlightDirect: hadInFlightDirect || hadPostedPulse,
+            enabledSourceCount: enabledList.count,
+            hasPreferredPulseHotkey: hotkeysSnapshot.preferredPulseHotkey != nil,
+            alreadyAtTarget: alreadyAtTarget
+        )
 
-        if useFastPulse, let hotkey = hotkeysSnapshot.preferredPulseHotkey {
-            // Proactively kick TextInputSwitcher in background if it was killed by jetsam
+        if primaryPath == .hotkeyPulse, let hotkey = hotkeysSnapshot.preferredPulseHotkey {
+            // Fallback path when runtime TSM symbols are unavailable.
             if !switcherWaker.isRunning {
                 switcherWaker.checkAndWarmAsync(force: false)
             }
-            pendingSwitchCompletion = (gen, targetLang, completion)
+            pendingSwitchCompletion = PendingSwitch(
+                gen: gen,
+                targetLang: targetLang,
+                requiresDirectIPCCompletion: false,
+                postedPulse: false,
+                completion: completion,
+                onSuperseded: onSuperseded
+            )
             if postSyntheticHotkeyPulse(hotkey) {
-                // Fast path completes immediately inside handleSystemInputSourceNotification (~2-5ms).
-                // Allow 150ms for TextInputSwitcher wake cycles (measured ~100ms on cold wake in macOS 26)
-                // before falling back to TSMDirectBridge / TISSelectInputSource so we never collide mid-switch!
+                pendingSwitchCompletion?.postedPulse = true
                 let verify = DispatchWorkItem { [weak self] in
-                    guard let self, self.generationTracker.isCurrent(gen) else { return }
-                    let done = self.pendingSwitchCompletion?.completion
-                    self.pendingSwitchCompletion = nil
+                    guard let self, self.generationTracker.isCurrent(gen), self.pendingSwitchCompletion?.gen == gen else { return }
                     let nowInfo = self.currentInputSource()
                     if nowInfo?.language == targetLang {
-                        done?(nowInfo)
+                        self.completePendingSwitch(expectedGeneration: gen, info: nowInfo)
                         return
                     }
-                    self.selectDirectly(targetTIS, expectedGeneration: gen) { [weak self] in
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) { [weak self] in
-                            guard let self, self.generationTracker.isCurrent(gen) else { return }
-                            done?(self.currentInputSource())
-                        }
+                    _ = TISSelectInputSource(targetTIS)
+                    let afterTISWork = DispatchWorkItem { [weak self] in
+                        guard let self else { return }
+                        self.completePendingSwitch(expectedGeneration: gen, info: self.currentInputSource())
                     }
+                    self.pendingVerificationWork = afterTISWork
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.015, execute: afterTISWork)
                 }
                 pendingVerificationWork = verify
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.150, execute: verify)
@@ -392,38 +491,167 @@ final class LocalSwitchEngine {
             pendingSwitchCompletion = nil
         }
 
-        // Direct path (used when remote viewer is focused for Auto-ABC, >2 input sources, hotkey 60/61 disabled,
-        // an earlier direct TSM IPC is in-flight, or Korean activation encounters a key-focus vs frontmost-app PID mismatch)
-        pendingSwitchCompletion = (gen, targetLang, completion)
+        // Primary deterministic direct TSM path (`com.apple.tsm.portname`, msg ID 7) with
+        // `TISSelectInputSource` + optional hotkey pulse safety net if a non-TSM process ignores IPC.
+        // `requiresDirectIPCCompletion: true` ensures global TIS notifications never complete this
+        // switch before direct per-process TSM IPC finishes (important for multi-PID & forced resync).
+        pendingSwitchCompletion = PendingSwitch(
+            gen: gen,
+            targetLang: targetLang,
+            requiresDirectIPCCompletion: true,
+            postedPulse: false,
+            completion: completion,
+            onSuperseded: onSuperseded
+        )
+        let isKeyboardLayout = (describe(targetTIS)?.isKeyboardLayout == true)
+        let canFallbackPulse = allowHotkeyPulse
+            && !alreadyAtTarget
+            && !hadPostedPulse
+            && enabledList.count == 2
+            && hotkeysSnapshot.preferredPulseHotkey != nil
+        let timedOut = OSAllocatedUnfairLock<Bool>(initialState: false)
+        var fallbackStarted = false
 
-        let finishDirectVerification: () -> Void = { [weak self] in
-            guard let self, self.generationTracker.isCurrent(gen), self.pendingSwitchCompletion != nil else { return }
-            let done = self.pendingSwitchCompletion?.completion
-            self.pendingSwitchCompletion = nil
+        let scheduleFallbackWork: (TimeInterval, @escaping () -> Void) -> Void = { [weak self] delay, block in
+            guard let self else { return }
+            let work = DispatchWorkItem(block: block)
             self.pendingVerificationWork?.cancel()
-            self.pendingVerificationWork = nil
-            let nowInfo = self.currentInputSource()
-            if nowInfo?.language != targetLang {
-                _ = TISSelectInputSource(targetTIS)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) { [weak self] in
-                    guard let self, self.generationTracker.isCurrent(gen) else { return }
-                    done?(self.currentInputSource())
-                }
-                return
-            }
-            done?(nowInfo)
+            self.pendingVerificationWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
         }
 
-        // Bounded 80ms hard-cap timer guarantees completion even if a hung helper stalls the off-main TSM IPC queue.
-        let hardCap = DispatchWorkItem(block: finishDirectVerification)
-        pendingVerificationWork = hardCap
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.080, execute: hardCap)
-
-        selectDirectly(targetTIS, expectedGeneration: gen) { [weak self] in
-            guard let self, self.generationTracker.isCurrent(gen), self.pendingSwitchCompletion != nil else { return }
-            // Healthy TSM IPC completed quickly (<1ms) -> replace 80ms hard cap with tight 25ms verification check.
+        let finishWithFallback: (_ allowPulseFirst: Bool) -> Void = { [weak self] allowPulseFirst in
+            guard let self,
+                  !fallbackStarted,
+                  self.generationTracker.isCurrent(gen),
+                  self.pendingSwitchCompletion?.gen == gen else { return }
+            fallbackStarted = true
             self.pendingVerificationWork?.cancel()
-            let directFallback = DispatchWorkItem(block: finishDirectVerification)
+            self.pendingVerificationWork = nil
+            // Direct IPC phase is over (completed or timed out): allow system TIS notifications
+            // to resolve this pending switch while keeping `pendingSwitchCompletion` live so
+            // rapid toggles (`toggleKoreanEnglish`) still observe `pending.targetLang` during fallback.
+            self.pendingSwitchCompletion?.requiresDirectIPCCompletion = false
+
+            let nowInfo = self.currentInputSource()
+            if !allowPulseFirst && nowInfo?.language == targetLang {
+                self.completePendingSwitch(expectedGeneration: gen, info: nowInfo)
+                return
+            }
+
+            if allowPulseFirst,
+               canFallbackPulse,
+               nowInfo?.language != targetLang,
+               let hotkey = self.hotkeysSnapshot.preferredPulseHotkey {
+                if !self.switcherWaker.isRunning {
+                    self.switcherWaker.checkAndWarmAsync(force: false)
+                }
+                if self.postSyntheticHotkeyPulse(hotkey) {
+                    self.pendingSwitchCompletion?.postedPulse = true
+                    scheduleFallbackWork(0.050) { [weak self] in
+                        guard let self, self.generationTracker.isCurrent(gen), self.pendingSwitchCompletion?.gen == gen else { return }
+                        let afterPulse = self.currentInputSource()
+                        if afterPulse?.language == targetLang {
+                            self.completePendingSwitch(expectedGeneration: gen, info: afterPulse)
+                            return
+                        }
+                        _ = TISSelectInputSource(targetTIS)
+                        scheduleFallbackWork(0.015) { [weak self] in
+                            guard let self else { return }
+                            self.completePendingSwitch(expectedGeneration: gen, info: self.currentInputSource())
+                        }
+                    }
+                    return
+                }
+            }
+
+            _ = TISSelectInputSource(targetTIS)
+            scheduleFallbackWork(0.015) { [weak self] in
+                guard let self, self.generationTracker.isCurrent(gen), self.pendingSwitchCompletion?.gen == gen else { return }
+                let afterTIS = self.currentInputSource()
+                if afterTIS?.language != targetLang,
+                   canFallbackPulse,
+                   let hotkey = self.hotkeysSnapshot.preferredPulseHotkey {
+                    if !self.switcherWaker.isRunning {
+                        self.switcherWaker.checkAndWarmAsync(force: false)
+                    }
+                    if self.postSyntheticHotkeyPulse(hotkey) {
+                        self.pendingSwitchCompletion?.postedPulse = true
+                        scheduleFallbackWork(0.035) { [weak self] in
+                            guard let self else { return }
+                            self.completePendingSwitch(expectedGeneration: gen, info: self.currentInputSource())
+                        }
+                        return
+                    }
+                }
+                self.completePendingSwitch(expectedGeneration: gen, info: afterTIS)
+            }
+        }
+
+        // When direct TSM fails on a non-TSM external app while switching to a CJK input method (not keyboard layout),
+        // defer `TISSelectInputSource` so we can try the hotkey pulse first without prematurely flipping global TIS.
+        let deferTISOnFailure = !isKeyboardLayout && canFallbackPulse
+
+        // 140ms direct-IPC wait cap before starting fallback if a busy helper stalls the off-main TSM IPC queue.
+        // Marks `timedOut = true` so not-yet-started per-PID sends and late main-thread completion callbacks for `gen`
+        // abort cleanly (any already-running `CFMessagePortSendRequest` finishes within its own per-PID timeout).
+        let hardCap = DispatchWorkItem {
+            timedOut.withLock { $0 = true }
+            finishWithFallback(deferTISOnFailure)
+        }
+        pendingVerificationWork = hardCap
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.140, execute: hardCap)
+
+        selectDirectly(
+            targetTIS,
+            expectedGeneration: gen,
+            deferTISOnFailure: deferTISOnFailure,
+            abortedFlag: timedOut
+        ) { [weak self] outcome in
+            guard let self,
+                  self.generationTracker.isCurrent(gen),
+                  !timedOut.withLock({ $0 }),
+                  self.pendingSwitchCompletion?.gen == gen else { return }
+
+            if outcome == .failed && deferTISOnFailure {
+                // Direct TSM failed on a non-TSM app for CJK: fall back to hotkey pulse before touching global TIS.
+                finishWithFallback(true)
+                return
+            }
+
+            // If we superseded an already-posted synthetic hotkey pulse, wait 50ms for that pulse to
+            // settle before finalizing so we can deterministically re-apply `targetTIS` if the stale pulse flips it.
+            if hadPostedPulse {
+                self.pendingVerificationWork?.cancel()
+                let settleWork = DispatchWorkItem { [weak self] in
+                    guard let self, self.generationTracker.isCurrent(gen), self.pendingSwitchCompletion?.gen == gen else { return }
+                    if self.currentInputSource()?.language == targetLang {
+                        finishWithFallback(false)
+                        return
+                    }
+                    self.selectDirectly(targetTIS, expectedGeneration: gen) { [weak self] _ in
+                        guard let self, self.generationTracker.isCurrent(gen), self.pendingSwitchCompletion?.gen == gen else { return }
+                        finishWithFallback(false)
+                    }
+                }
+                self.pendingVerificationWork = settleWork
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.050, execute: settleWork)
+                return
+            }
+
+            // Direct TSM IPC (or in-process self-focused TIS) has finished: allow TIS notifications to resolve.
+            self.pendingSwitchCompletion?.requiresDirectIPCCompletion = false
+
+            if self.currentInputSource()?.language == targetLang {
+                // Already landed on targetLang (~4-9ms).
+                finishWithFallback(false)
+                return
+            }
+            // Wait briefly for macOS TIS notification before running the TIS/pulse safety net.
+            self.pendingVerificationWork?.cancel()
+            let directFallback = DispatchWorkItem {
+                finishWithFallback(false)
+            }
             self.pendingVerificationWork = directFallback
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.025, execute: directFallback)
         }
@@ -431,18 +659,26 @@ final class LocalSwitchEngine {
 
     /// Switches directly to a specific input source ID (used when restoring a saved local input source).
     func switchToSourceID(_ sourceID: String, allowHotkeyPulse: Bool = false) {
+        let hadPostedPulse = (pendingSwitchCompletion?.postedPulse == true)
         let gen = generationTracker.advance()
-        pendingVerificationWork?.cancel()
-        pendingVerificationWork = nil
-        pendingSwitchCompletion = nil
+        supersedePendingSwitch()
 
         let hadInFlightDirect = generationTracker.hasInFlightDirectSwitch
-        if generationTracker.canShortCircuitAlreadyAtTarget(currentInputSource()?.id == sourceID) {
+        let alreadyAtTarget = (currentInputSource()?.id == sourceID)
+        if generationTracker.canShortCircuitAlreadyAtTarget(alreadyAtTarget, hadPostedPulse: hadPostedPulse) {
             return
         }
         let list = selectableKeyboardTISSources()
         guard let target = list.first(where: { stringProperty($0, kTISPropertyInputSourceID) == sourceID }) else { return }
-        if allowHotkeyPulse, !hadInFlightDirect, list.count == 2, let hotkey = hotkeysSnapshot.preferredPulseHotkey {
+        let path = InputSwitchPathPolicy.primaryPath(
+            directTSMAvailable: TSMDirectBridge.isAvailable,
+            allowHotkeyPulse: allowHotkeyPulse,
+            hadInFlightDirect: hadInFlightDirect || hadPostedPulse,
+            enabledSourceCount: list.count,
+            hasPreferredPulseHotkey: hotkeysSnapshot.preferredPulseHotkey != nil,
+            alreadyAtTarget: alreadyAtTarget
+        )
+        if path == .hotkeyPulse, let hotkey = hotkeysSnapshot.preferredPulseHotkey {
             _ = postSyntheticHotkeyPulse(hotkey)
             return
         }
@@ -452,20 +688,37 @@ final class LocalSwitchEngine {
     private func selectDirectly(
         _ source: TISInputSource,
         expectedGeneration gen: UInt64,
-        completion: (() -> Void)? = nil
+        deferTISOnFailure: Bool = false,
+        abortedFlag: OSAllocatedUnfairLock<Bool>? = nil,
+        completion: ((TSMDirectBridge.DirectOutcome) -> Void)? = nil
     ) {
         let isKeyboardLayout = (describe(source)?.isKeyboardLayout == true)
         let tracker = generationTracker
         tracker.beginInFlightDirectSwitch()
+        let stillActive: @Sendable () -> Bool = {
+            guard tracker.isCurrent(gen) else { return false }
+            if let abortedFlag, abortedFlag.withLock({ $0 }) { return false }
+            return true
+        }
         // First try TSMDirectBridge off-main (macism trick — reliably activates Korean 2-Set in focused app(s))
-        TSMDirectBridge.selectInFocusedAppAsync(source, isCurrent: { tracker.isCurrent(gen) }) { [weak self] succeeded in
-            defer { tracker.endInFlightDirectSwitch() }
-            guard self != nil, tracker.isCurrent(gen) else { return }
-            if !succeeded || isKeyboardLayout {
-                // Fall back to TISSelectInputSource on failure, or mirror plain keyboard layouts so menu bar stays in sync
+        TSMDirectBridge.selectInFocusedAppAsync(source, isCurrent: stillActive) { [weak self] outcome in
+            tracker.endInFlightDirectSwitch()
+            guard self != nil, stillActive() else { return }
+            switch outcome {
+            case .succeeded:
+                if isKeyboardLayout {
+                    // Mirror plain keyboard layouts so menu bar stays in sync immediately
+                    _ = TISSelectInputSource(source)
+                }
+            case .selfFocused:
+                // TailIME itself is focused: in-process TISSelectInputSource activates directly
                 _ = TISSelectInputSource(source)
+            case .failed:
+                if !deferTISOnFailure || isKeyboardLayout {
+                    _ = TISSelectInputSource(source)
+                }
             }
-            completion?()
+            completion?(outcome)
         }
     }
 

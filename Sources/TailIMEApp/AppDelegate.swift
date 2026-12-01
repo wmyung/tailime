@@ -357,14 +357,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        let supersedeHold: () -> Void = { [weak self] in
+            guard let self, holdGen != 0 else { return }
+            if fromSessionTap {
+                if self.currentSessionHoldGen == holdGen {
+                    self.currentSessionHoldGen = 0
+                }
+                self.tapController.flushSessionHoldGateAsync(reason: .completed, expectedGeneration: holdGen)
+            } else {
+                if self.currentLocalHoldGen == holdGen {
+                    self.currentLocalHoldGen = 0
+                }
+                self.tapController.flushHoldGateAsync(reason: .completed, expectedGeneration: holdGen)
+            }
+        }
+
         // Preserve macOS's native "previous input source" semantics when 3+ input sources are enabled
         // and the trigger came from macOS's own Symbolic Hotkey 60!
         if spec?.origin == .systemHotkey && localEngine.enabledKeyboardSources().count > 2 {
-            localEngine.pulseNativePreviousSource(completion: finishHold)
+            localEngine.pulseNativePreviousSource(onSuperseded: supersedeHold, completion: finishHold)
             return
         }
 
-        let targetLang = localEngine.toggleKoreanEnglish(allowHotkeyPulse: true, completion: finishHold)
+        let targetLang = localEngine.toggleKoreanEnglish(
+            allowHotkeyPulse: true,
+            onSuperseded: supersedeHold,
+            completion: finishHold
+        )
         if settings.showLocalHUD {
             hudController.showLocalSwitch(language: targetLang)
         }
@@ -584,7 +603,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let conflicts = self.detectConflictingIMEApps()
                 return [
                     "ok": true,
-                    "version": "1.1.0",
+                    "version": "1.1.1",
                     "enabled": self.settingsStore.settings.enabled,
                     "paused": self.paused,
                     "accessibility": AXIsProcessTrusted(),
@@ -615,7 +634,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                       let lang = InputLanguage(rawValue: langStr) else {
                     return ["ok": false, "error": "lang must be 'ko' or 'en'"]
                 }
-                self.localEngine.switchTo(language: lang, allowHotkeyPulse: true)
+                self.localEngine.switchTo(
+                    language: lang,
+                    allowHotkeyPulse: true,
+                    forceDirectWhenAtTarget: lang == .korean
+                )
                 return ["ok": true, "target": lang.rawValue]
             case "pause":
                 self.paused = true
@@ -776,7 +799,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let diag = DiagnosticsSummary(
-            version: "1.1.0",
+            version: "1.1.1",
             enabled: settings.enabled,
             paused: paused,
             hidTapActive: hidTapActive,

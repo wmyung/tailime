@@ -8,7 +8,7 @@
 [![Arch](https://img.shields.io/badge/arch-macOS%20Universal%20%7C%20Windows%20x64-blue)](https://github.com/wmyung/tailime/releases/latest)
 [![Dependencies](https://img.shields.io/badge/dependencies-zero%20external%20packages-brightgreen)](#소스에서-빌드)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
-[![Download](https://img.shields.io/badge/Release-v1.1.0-0071e3)](https://github.com/wmyung/tailime/releases/tag/v1.1.0)
+[![Download](https://img.shields.io/badge/Release-v1.1.1-0071e3)](https://github.com/wmyung/tailime/releases/tag/v1.1.1)
 
 ---
 
@@ -23,23 +23,23 @@ Mac과 Windows를 함께 쓰며 **RustDesk·RDP(원격 데스크톱/Windows App)
 
 ---
 
-## 바로 다운로드 & 설치 (`v1.1.0`)
+## 바로 다운로드 & 설치 (`v1.1.1`)
 
 ### macOS 설치파일 (Universal `arm64` + `x86_64`)
-- **원클릭 설치 패키지 (`.pkg`):** **[TailIME-1.1.0-macos.pkg](https://github.com/wmyung/tailime/releases/download/v1.1.0/TailIME-1.1.0-macos.pkg)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.0/TailIME-1.1.0-macos.pkg.sha256))
-- **디스크 이미지 (`.dmg`):** **[TailIME-1.1.0-macos.dmg](https://github.com/wmyung/tailime/releases/download/v1.1.0/TailIME-1.1.0-macos.dmg)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.0/TailIME-1.1.0-macos.dmg.sha256))
-- **포터블 압축파일 (`.zip`):** **[TailIME-1.1.0-macos.zip](https://github.com/wmyung/tailime/releases/download/v1.1.0/TailIME-1.1.0-macos.zip)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.0/TailIME-1.1.0-macos.zip.sha256))
+- **원클릭 설치 패키지 (`.pkg`):** **[TailIME-1.1.1-macos.pkg](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-macos.pkg)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-macos.pkg.sha256))
+- **디스크 이미지 (`.dmg`):** **[TailIME-1.1.1-macos.dmg](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-macos.dmg)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-macos.dmg.sha256))
+- **포터블 압축파일 (`.zip`):** **[TailIME-1.1.1-macos.zip](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-macos.zip)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-macos.zip.sha256))
 
 ```bash
-unzip TailIME-1.1.0-macos.zip
-cd TailIME-1.1.0
+unzip TailIME-1.1.1-macos.zip
+cd TailIME-1.1.1
 ./install.sh --link-cli
 ```
 
 ### Windows 10 / 11 설치파일 (`x64`)
-- **GUI 설치 프로그램 (`.exe`):** **[TailIME-1.1.0-windows-x64-setup.exe](https://github.com/wmyung/tailime/releases/download/v1.1.0/TailIME-1.1.0-windows-x64-setup.exe)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.0/TailIME-1.1.0-windows-x64-setup.exe.sha256))
+- **GUI 설치 프로그램 (`.exe`):** **[TailIME-1.1.1-windows-x64-setup.exe](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-windows-x64-setup.exe)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-windows-x64-setup.exe.sha256))
   - `%LOCALAPPDATA%\TailIME\`에 설치되며 시작 메뉴 바로가기, 자동 실행, Windows 앱 제거 항목, 사용자 `PATH`(`tailime-ctl.exe`), Tailscale 전용 방화벽 규칙(UDP `39418`, `100.64.0.0/10`·`fd7a:115c:a1e0::/48` 한정)을 자동으로 등록합니다.
-- **포터블 압축파일 (`.zip`):** **[TailIME-1.1.0-windows-x64.zip](https://github.com/wmyung/tailime/releases/download/v1.1.0/TailIME-1.1.0-windows-x64.zip)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.0/TailIME-1.1.0-windows-x64.zip.sha256))
+- **포터블 압축파일 (`.zip`):** **[TailIME-1.1.1-windows-x64.zip](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-windows-x64.zip)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-windows-x64.zip.sha256))
 
 ```powershell
 # 포터블 ZIP 설치 (PowerShell)
@@ -76,7 +76,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -AddFirewall
 ### 2. 로컬 Mac 초저지연 한영 전환 (macOS 13 ~ 26+)
 - 전용 `.userInteractive` 스레드 **HID 레벨 `CGEventTap`**(`.cghidEventTap`)으로 `keyDown` 즉시 전환
 - macOS 26+ `com.apple.TextInputSwitcher` 백그라운드 자동 웜업
-- `CGEventSource(.privateState)` 원자적 펄스 + `TSMDirectBridge`(`macism` 방식 포커스 앱 직접 전환) 폴백 + 짧은 FIFO `HoldGate`(포커스 변경 시 고아 `keyUp`·모디파이어 보존으로 키 stuck 방지)
+- `TSMDirectBridge`(`com.apple.tsm.portname`, msg ID 7) **프로세스 직접 TSM IPC**를 기본 전환 경로(`~4–9 ms`)로 사용해 `TextInputSwitcher` 포커스 불일치 우회 + 비-TSM 앱용 `TISSelectInputSource`·`CGEventSource(.privateState)` 펄스 폴백 + 짧은 FIFO `HoldGate`(포커스 변경 시 고아 `keyUp`·모디파이어 보존으로 키 stuck 방지)
 
 ### 3. Tailscale 원격 Mac 한영 전환 (RustDesk·화면공유·VNC·Jump·Parsec 등)
 - **하이브리드 절대 상태 동기화**: 토글 대신 **절대 목표 언어(`ko` / `en`)** 전송
@@ -140,7 +140,7 @@ echo "TKP1:..." | tailime-ctl pair-import
 
 ### 5. 원격 Mac(특히 Electron 앱 · RustDesk)에서 한글 자소가 분리되어(`ㄹㅣㄷㅡㅁㅣㅇㅔ`) 입력될 때
 - **macOS `KoreanIM(KIM_Extension)` 포커스 불일치 (Electron / Chromium 앱에서 발생):** macOS 2벌식 한글은 자판 레이아웃(`2SetHangul`)과 조합 서버(`KIM_Extension`) 두 계층으로 동작합니다. 한영 전환 시점에 원격 Mac의 RustDesk 연결 상태 플로팅 창(`RustDesk --cm`) 등이 잠깐 키 포커스를 가져가면 `TextInputSwitcher`에서 `target app and typing focus mismatch`가 발생할 수 있고, 대상 Electron/Chromium 앱(VS Code, Antigravity, Slack, Chrome 등)에 `KIM_Extension`이 붙지 않아 자모가 조합 없이(`ㄹㅣㄷㅡㅁㅣㅇㅔ`) 그대로 입력됩니다.
-  - **내장 완화 (`v1.0.2+`):** 한글 전환 시 키 포커스 PID(`CPSGetKeyFocusProcess`)와 전면 앱(`frontmostApplication`) PID가 다르면 메인 스레드를 막지 않고 `TSMDirectBridge`로 두 대상 프로세스 모두에 직접 전환 신호를 전달한 뒤 25ms 후 TIS 상태를 확인하며, 일반 단축키 펄스 경로에서는 `TextInputSwitcher` 콜드 기동 중 충돌을 막기 위해 폴백 대기 시간을 150ms로 확보했습니다.
+  - **근본 수정 (`v1.1.1+`):** 이제 가용 시 **포커스 프로세스 직접 TSM Mach IPC(`com.apple.tsm.portname`, msg ID 7)**를 기본 전환 경로(`~4–9 ms`)로 사용해, 전역 TIS만 바뀌고 `KIM_Extension`이 붙지 않는 macOS `TextInputSwitcher`의 `target app and typing focus mismatch`를 원천 우회합니다. 원격 한글 전환 및 `tailime-ctl set ko`에서는 전역 TIS가 이미 한글이더라도 직접 TSM 재동기화를 수행하며, 빠른 연타 시 `InputSwitchPathPolicy`로 결정적으로 교대 전환하고, 플로팅 HUD 패널은 키/메인 포커스를 받지 않도록(`canBecomeKey = false`) 강화했습니다.
   - **빠른 복구:** 이미 자소가 분리된 상태라면 원격 Mac에서 `Cmd+Tab`으로 다른 앱에 갔다가 돌아오거나, 다른 창을 한 번 클릭한 뒤 입력창을 다시 클릭하거나, 한영키를 한 번 껐다 켜서 `KIM_Extension` 재연결을 시도해 볼 수 있습니다. 원격 Mac에 떠 있는 RustDesk 연결 상태 창(`--cm`)을 최소화해 두는 것도 포커스 충돌을 줄이는 데 도움이 됩니다.
 - **RustDesk 키보드 모드 확인:** RustDesk가 **Translate mode**로 동작하면 `CGEventKeyboardSetUnicodeString`으로 문자를 직접 주입해 macOS `KoreanIM` 조합기를 우회할 수 있습니다. RustDesk 툴바의 키보드 아이콘에서 **Map mode**를 선택(필요 시 같은 메뉴에서 macOS용 **Input Source 1 / 2** 전환)하고, TailIME의 **원격 창 포커스 시 로컬 자동 영문(ABC) 고정**을 켜 두세요.
 
@@ -178,8 +178,8 @@ swift run tailime-test
 ```
 
 빌드 산출물(`dist/`):
-- **macOS:** `TailIME-1.1.0-macos.pkg`, `TailIME-1.1.0-macos.dmg`, `TailIME-1.1.0-macos.zip`
-- **Windows:** `TailIME-1.1.0-windows-x64-setup.exe`, `TailIME-1.1.0-windows-x64.zip`
+- **macOS:** `TailIME-1.1.1-macos.pkg`, `TailIME-1.1.1-macos.dmg`, `TailIME-1.1.1-macos.zip`
+- **Windows:** `TailIME-1.1.1-windows-x64-setup.exe`, `TailIME-1.1.1-windows-x64.zip`
 
 > 재빌드 후에도 macOS 손쉬운 사용 권한을 유지하려면 `./scripts/setup-local-cert.sh`로 로컬 서명 인증서를 한 번 만든 뒤 `CODESIGN_IDENTITY="TailIME Local Signing" ./scripts/package-dist.sh`로 빌드하세요.
 

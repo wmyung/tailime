@@ -27,7 +27,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let tabView = NSTabView()
 
     // Header
-    private let headerVersionLabel = NSTextField(labelWithString: "v1.1.0")
+    private let headerVersionLabel = NSTextField(labelWithString: "v1.1.1")
     private let statusPillContainer = NSView()
     private let statusPillLabel = NSTextField(labelWithString: "")
 

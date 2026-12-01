@@ -55,6 +55,7 @@ final class RemoteCoordinator {
 
     // Pending remote receiver `expectSet` safety-net timers (cancelled if in-band carrier arrives first!)
     private var pendingExpectWork: DispatchWorkItem?
+    private var carrierHoldGateTracker = CarrierHoldGateTracker()
     private var lastCarrierArrivalAt: TimeInterval = 0
     private var lastCarrierLanguage: InputLanguage?
 
@@ -492,7 +493,7 @@ final class RemoteCoordinator {
             bootSessionID: bootSessionID,
             seq: seq,
             targetLanguage: targetLang,
-            version: "1.1.0"
+            version: "1.1.1"
         )
         udpEndpoint.send(message: msg, toIP: ip, key: key, nonce: nonce)
 
@@ -542,7 +543,7 @@ final class RemoteCoordinator {
             seq: seq,
             targetLanguage: targetLang,
             carrierDeadlineMs: deadlineMs,
-            version: "1.1.0"
+            version: "1.1.1"
         )
         udpEndpoint.send(message: msg, toIP: ip, key: key, nonce: nonce)
 
@@ -659,7 +660,7 @@ final class RemoteCoordinator {
             senderName: hostDisplayName,
             bootSessionID: bootSessionID,
             seq: seq,
-            version: "1.1.0"
+            version: "1.1.1"
         )
         udpEndpoint.send(message: msg, toIP: ip, key: key, nonce: nonce)
 
@@ -814,7 +815,7 @@ final class RemoteCoordinator {
                 publicKeyBase64: self.identity.publicKeyBase64,
                 pairReply: isReply,
                 senderOS: "macOS",
-                version: "1.1.0"
+                version: "1.1.1"
             )
             self.udpEndpoint.send(message: hello, toIP: trimmedIP, key: nil)
         }
@@ -879,15 +880,23 @@ final class RemoteCoordinator {
                 self.pendingExpectWork = nil
                 self.lastCarrierArrivalAt = ProcessInfo.processInfo.systemUptime
                 self.lastCarrierLanguage = targetLang
-                self.localEngine.switchTo(language: targetLang, allowHotkeyPulse: true) { [weak self] info in
-                    guard let self else { return }
-                    if sessionHoldGen != 0 {
-                        self.tapController.flushSessionHoldGateAsync(reason: .completed, expectedGeneration: sessionHoldGen)
+                self.carrierHoldGateTracker.record(sessionHoldGen)
+                let supersedeCarrierHold: (() -> Void)? = sessionHoldGen != 0 ? { [weak self] in
+                    self?.flushPendingCarrierSessionHoldGate(matching: sessionHoldGen)
+                } : nil
+                self.localEngine.switchTo(
+                    language: targetLang,
+                    allowHotkeyPulse: true,
+                    forceDirectWhenAtTarget: targetLang == .korean,
+                    onSuperseded: supersedeCarrierHold,
+                    completion: { [weak self] info in
+                        guard let self else { return }
+                        self.flushPendingCarrierSessionHoldGate(matching: sessionHoldGen)
+                        if let info {
+                            self.broadcastLocalStateChange(info)
+                        }
                     }
-                    if let info {
-                        self.broadcastLocalStateChange(info)
-                    }
-                }
+                )
             }
         }
 
@@ -954,7 +963,7 @@ final class RemoteCoordinator {
                 sourceID: cur?.id,
                 ok: true,
                 senderOS: "macOS",
-                version: "1.1.0"
+                version: "1.1.1"
             )
             // Cache pong so a ping retry survives a lost pong response!
             udpEndpoint.cacheIdempotentReply(
@@ -1035,29 +1044,35 @@ final class RemoteCoordinator {
             pendingExpectWork?.cancel()
             pendingExpectWork = nil
             markPairedControllerActive()
-            localEngine.switchTo(language: targetLang, allowHotkeyPulse: true) { [weak self] info in
-                guard let self else { return }
-                let resultLang = info?.language ?? targetLang
-                let ack = WireMessage(
-                    cmd: .ack,
-                    senderDeviceID: self.identity.deviceID,
-                    senderName: self.hostDisplayName,
-                    bootSessionID: self.bootSessionID,
-                    seq: self.nextSeq(),
-                    replyToSeq: msg.seq,
-                    currentLanguage: resultLang,
-                    sourceID: info?.id,
-                    ok: true,
-                    via: "udp"
-                )
-                self.udpEndpoint.cacheIdempotentReply(
-                    ack,
-                    forSenderDeviceID: msg.senderDeviceID,
-                    bootSessionID: msg.bootSessionID,
-                    seq: msg.seq
-                )
-                self.udpEndpoint.send(message: ack, toIP: srcIP, port: srcPort, key: peerKey, nonce: incoming.packet.nonce)
-            }
+            localEngine.switchTo(
+                language: targetLang,
+                allowHotkeyPulse: true,
+                forceDirectWhenAtTarget: targetLang == .korean,
+                completion: { [weak self] info in
+                    guard let self else { return }
+                    self.flushPendingCarrierSessionHoldGate()
+                    let resultLang = info?.language ?? targetLang
+                    let ack = WireMessage(
+                        cmd: .ack,
+                        senderDeviceID: self.identity.deviceID,
+                        senderName: self.hostDisplayName,
+                        bootSessionID: self.bootSessionID,
+                        seq: self.nextSeq(),
+                        replyToSeq: msg.seq,
+                        currentLanguage: resultLang,
+                        sourceID: info?.id,
+                        ok: true,
+                        via: "udp"
+                    )
+                    self.udpEndpoint.cacheIdempotentReply(
+                        ack,
+                        forSenderDeviceID: msg.senderDeviceID,
+                        bootSessionID: msg.bootSessionID,
+                        seq: msg.seq
+                    )
+                    self.udpEndpoint.send(message: ack, toIP: srcIP, port: srcPort, key: peerKey, nonce: incoming.packet.nonce)
+                }
+            )
 
         case .expectSet:
             guard incoming.packet.authenticated, let peerKey, let targetLang = msg.targetLanguage else { return }
@@ -1105,23 +1120,29 @@ final class RemoteCoordinator {
                     self.udpEndpoint.send(message: ack, toIP: srcIP, port: srcPort, key: peerKey, nonce: incoming.packet.nonce)
                     return
                 }
-                self.localEngine.switchTo(language: targetLang, allowHotkeyPulse: true) { [weak self] info in
-                    guard let self else { return }
-                    let ack = WireMessage(
-                        cmd: .ack,
-                        senderDeviceID: self.identity.deviceID,
-                        senderName: self.hostDisplayName,
-                        bootSessionID: self.bootSessionID,
-                        seq: self.nextSeq(),
-                        replyToSeq: msg.seq,
-                        currentLanguage: info?.language ?? targetLang,
-                        sourceID: info?.id,
-                        ok: true,
-                        via: "udp-fallback"
-                    )
-                    self.udpEndpoint.cacheIdempotentReply(ack, forSenderDeviceID: msg.senderDeviceID, bootSessionID: msg.bootSessionID, seq: msg.seq)
-                    self.udpEndpoint.send(message: ack, toIP: srcIP, port: srcPort, key: peerKey, nonce: incoming.packet.nonce)
-                }
+                self.localEngine.switchTo(
+                    language: targetLang,
+                    allowHotkeyPulse: true,
+                    forceDirectWhenAtTarget: targetLang == .korean,
+                    completion: { [weak self] info in
+                        guard let self else { return }
+                        self.flushPendingCarrierSessionHoldGate()
+                        let ack = WireMessage(
+                            cmd: .ack,
+                            senderDeviceID: self.identity.deviceID,
+                            senderName: self.hostDisplayName,
+                            bootSessionID: self.bootSessionID,
+                            seq: self.nextSeq(),
+                            replyToSeq: msg.seq,
+                            currentLanguage: info?.language ?? targetLang,
+                            sourceID: info?.id,
+                            ok: true,
+                            via: "udp-fallback"
+                        )
+                        self.udpEndpoint.cacheIdempotentReply(ack, forSenderDeviceID: msg.senderDeviceID, bootSessionID: msg.bootSessionID, seq: msg.seq)
+                        self.udpEndpoint.send(message: ack, toIP: srcIP, port: srcPort, key: peerKey, nonce: incoming.packet.nonce)
+                    }
+                )
             }
             pendingExpectWork = work
             DispatchQueue.main.asyncAfter(deadline: .now() + deadlineSec, execute: work)
@@ -1332,6 +1353,13 @@ final class RemoteCoordinator {
     }
 
     // MARK: - Helpers
+
+    private func flushPendingCarrierSessionHoldGate(matching expected: UInt64? = nil) {
+        guard let genToFlush = carrierHoldGateTracker.consumeGenerationToFlush(matching: expected) else {
+            return
+        }
+        tapController.flushSessionHoldGateAsync(reason: .completed, expectedGeneration: genToFlush)
+    }
 
     private func markPairedControllerActive() {
         // Short 30s authenticated window refreshed only by HMAC-authenticated UDP keepalive/commands.
