@@ -50,7 +50,8 @@ public enum TriggerResolver {
     public static func resolveActiveTriggers(
         settings: AppSettings,
         systemHotkeys: InputSourceHotkeysSnapshot,
-        karabiner: KarabinerDiscoveryResult
+        karabiner: KarabinerDiscoveryResult,
+        hidRemapActive: Bool = true
     ) -> [TriggerSpec] {
         var result: [TriggerSpec] = []
         var seen: Set<String> = []
@@ -97,6 +98,28 @@ public enum TriggerResolver {
         if settings.autoDetectKarabiner {
             for spec in karabiner.detectedTriggers {
                 append(spec)
+            }
+        }
+
+        // 3b. If the user selected a modifier key in optional HID remap (Right Cmd / Right Opt / Right Ctrl)
+        // but physical HID remapping is currently bypassed (e.g., Karabiner-Elements running without an
+        // imported Korean switch rule), automatically fall back to standalone modifier-tap detection so
+        // the user's chosen physical key still switches reliably!
+        if settings.optionalHIDRemapEnabled && !hidRemapActive && karabiner.detectedTriggers.isEmpty {
+            let fallbackModifierKeyCode: Int64?
+            switch settings.optionalHIDSourceUsage {
+            case HIDKeyUsage.rightCommand: fallbackModifierKeyCode = VirtualKeyCode.rightCommand
+            case HIDKeyUsage.rightOption:  fallbackModifierKeyCode = VirtualKeyCode.rightOption
+            case HIDKeyUsage.rightControl: fallbackModifierKeyCode = VirtualKeyCode.rightControl
+            default: fallbackModifierKeyCode = nil
+            }
+            if let keyCode = fallbackModifierKeyCode {
+                append(TriggerSpec(
+                    keyCode: keyCode,
+                    modifiers: [],
+                    kind: .modifierTap,
+                    origin: .userPreset
+                ))
             }
         }
 

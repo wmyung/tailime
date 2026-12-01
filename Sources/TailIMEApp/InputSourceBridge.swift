@@ -232,6 +232,10 @@ final class LocalSwitchEngine {
     private struct PendingSwitch {
         let gen: UInt64
         let targetLang: InputLanguage?
+        let wasPreviouslyKorean: Bool
+        let overrideCountBefore: Int
+        let frontmostPID: pid_t
+        let forceVerifyActivation: Bool
         var requiresDirectIPCCompletion: Bool
         var postedPulse: Bool
         let completion: ((InputSourceInfo?) -> Void)?
@@ -246,12 +250,40 @@ final class LocalSwitchEngine {
     private var pendingVerificationWork: DispatchWorkItem?
     private var pendingSwitchCompletion: PendingSwitch?
     private let generationTracker = SwitchGenerationTracker()
+    private let layoutOverridePasteboard = NSPasteboard(name: NSPasteboard.Name("AppleKeyboardLayoutOverridePasteboard"))
+    private var lastObservedOverrideCount: Int = 0
+    private var verifiedKoreanPID: pid_t = 0
+    private(set) var lastKoreanSwitchHealthy: Bool = true
+    private var transientHealWindow: NSWindow?
+    private var transientHealTextView: NSTextView?
+    private var transientHealPrevFront: NSRunningApplication?
+    private var transientHealGen: UInt64 = 0
+    private var isPerformingTransientHeal = false
+    private var lastTransientHealAt: TimeInterval = 0
+    private var inputSourceObserver: NSObjectProtocol?
+    private var workspaceActivateObserver: NSObjectProtocol?
+
+    var hasPendingSwitch: Bool {
+        pendingSwitchCompletion != nil || isPerformingTransientHeal
+    }
 
     var onInputSourceChanged: ((InputSourceInfo) -> Void)?
+    /// Called right before transient offscreen focus handoff so the owner can synchronously
+    /// extend HID & Session HoldGates past the ~94ms heal/settle window.
+    /// Must return `true` only once HoldGates are confirmed armed; returning `false` aborts the heal
+    /// before any hidden window is activated.
+    var onWillPerformTransientHeal: ((String) -> Bool)?
+    /// Called when transient offscreen focus handoff finishes or aborts (`discardBuffered == true`
+    /// when the user switched to a third app mid-heal so buffered typing never leaks into it).
+    var onDidFinishTransientHeal: ((Bool) -> Void)?
+    /// Optional predicate returning `false` when transient focus handoff must not run
+    /// (e.g. while focused on a Remote Desktop viewer session).
+    var shouldAllowTransientHeal: (() -> Bool)?
 
     init(syntheticMarker: Int64) {
         self.syntheticMarker = syntheticMarker
         self.hotkeysSnapshot = SymbolicHotkeysParser.readSystem()
+        self.lastObservedOverrideCount = layoutOverridePasteboard.changeCount
         refreshSourceMemory()
         switcherWaker.checkAndWarmAsync(force: true)
     }
@@ -266,18 +298,71 @@ final class LocalSwitchEngine {
     }
 
     func startObservingInputSourceNotifications() {
-        DistributedNotificationCenter.default().addObserver(
+        stopObservingInputSourceNotifications()
+        inputSourceObserver = DistributedNotificationCenter.default().addObserver(
             forName: NSNotification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String),
             object: nil,
             queue: .main
         ) { [weak self] _ in
             self?.handleSystemInputSourceNotification()
         }
+        workspaceActivateObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notif in
+            guard let self,
+                  let app = notif.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
+                return
+            }
+            let pid = app.processIdentifier
+            if self.isPerformingTransientHeal {
+                if pid != getpid(), pid != self.transientHealPrevFront?.processIdentifier {
+                    let abortedGen = self.transientHealGen
+                    self.verifiedKoreanPID = 0
+                    self.lastKoreanSwitchHealthy = false
+                    self.cancelActiveTransientHealIfNeeded(restoreFocus: false, discardBuffered: true)
+                    self.completePendingSwitch(expectedGeneration: abortedGen, info: self.currentInputSource())
+                }
+                return
+            }
+            if pid != getpid(), pid != self.verifiedKoreanPID {
+                self.verifiedKoreanPID = 0
+            }
+        }
     }
 
-    /// Cancels any active verification timer and clears the current pending switch,
+    func stopObservingInputSourceNotifications() {
+        if let obs = inputSourceObserver {
+            DistributedNotificationCenter.default().removeObserver(obs)
+            inputSourceObserver = nil
+        }
+        if let obs = workspaceActivateObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            workspaceActivateObserver = nil
+        }
+        cancelActiveTransientHealIfNeeded(restoreFocus: true, discardBuffered: false)
+    }
+
+    private func cancelActiveTransientHealIfNeeded(restoreFocus: Bool = true, discardBuffered: Bool = false) {
+        guard isPerformingTransientHeal else { return }
+        isPerformingTransientHeal = false
+        transientHealGen = 0
+        transientHealWindow?.makeFirstResponder(nil)
+        transientHealWindow?.orderOut(nil)
+        let restoreTarget = transientHealPrevFront
+        transientHealPrevFront = nil
+        if restoreFocus,
+           NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() {
+            restoreTarget?.activate(options: [])
+        }
+        onDidFinishTransientHeal?(discardBuffered)
+    }
+
+    /// Cancels any active verification timer / transient heal and clears the current pending switch,
     /// invoking its `onSuperseded` callback so callers holding a HoldGate release it immediately.
     private func supersedePendingSwitch() {
+        cancelActiveTransientHealIfNeeded(restoreFocus: true, discardBuffered: false)
         pendingVerificationWork?.cancel()
         pendingVerificationWork = nil
         let previous = pendingSwitchCompletion
@@ -300,16 +385,52 @@ final class LocalSwitchEngine {
     }
 
     private func handleSystemInputSourceNotification() {
+        // Never resolve pending switches or flush HoldGate while the invisible offscreen
+        // Zombie/Detached Korean heal window is active.
+        guard !isPerformingTransientHeal else { return }
         guard let info = currentInputSource() else { return }
         rememberSource(info)
+        let currentOverrideCount = layoutOverridePasteboard.changeCount
+        let overrideAdvancedExternally = (currentOverrideCount != lastObservedOverrideCount)
+        lastObservedOverrideCount = currentOverrideCount
+        if overrideAdvancedExternally,
+           info.language == .korean,
+           !KoreanLayoutHealthPolicy.isZombieKorean(inputSourceID: info.id, layoutID: currentKeyboardLayoutID()),
+           let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+           frontPID > 0, frontPID != getpid() {
+            verifiedKoreanPID = frontPID
+        }
         if let pending = pendingSwitchCompletion,
-           generationTracker.isCurrent(pending.gen),
-           InputSwitchPathPolicy.shouldCompleteOnSystemNotification(
-               requiresDirectIPCCompletion: pending.requiresDirectIPCCompletion,
-               pendingTarget: pending.targetLang,
-               reportedLanguage: info.language
-           ) {
-            completePendingSwitch(expectedGeneration: pending.gen, info: info)
+           generationTracker.isCurrent(pending.gen) {
+            let canCompleteByPolicy = InputSwitchPathPolicy.shouldCompleteOnSystemNotification(
+                requiresDirectIPCCompletion: pending.requiresDirectIPCCompletion,
+                pendingTarget: pending.targetLang,
+                reportedLanguage: info.language
+            )
+            let healthy: Bool
+            if let targetLang = pending.targetLang {
+                healthy = isSourceHealthyForPending(
+                    info,
+                    targetLang: targetLang,
+                    wasPreviouslyKorean: pending.wasPreviouslyKorean,
+                    overrideCountBefore: pending.overrideCountBefore,
+                    frontmostPID: pending.frontmostPID,
+                    forceVerifyActivation: pending.forceVerifyActivation
+                )
+            } else {
+                healthy = !KoreanLayoutHealthPolicy.isZombieKorean(
+                    inputSourceID: info.id,
+                    layoutID: currentKeyboardLayoutID()
+                )
+            }
+            if canCompleteByPolicy && healthy {
+                lastKoreanSwitchHealthy = true
+                completePendingSwitch(expectedGeneration: pending.gen, info: info)
+            } else {
+                // Pending switch is still settling or awaiting Zombie/Detached Korean self-heal;
+                // hold off on `onInputSourceChanged` so HoldGate does not flush prematurely.
+                return
+            }
         }
         onInputSourceChanged?(info)
     }
@@ -331,6 +452,74 @@ final class LocalSwitchEngine {
     func currentInputSource() -> InputSourceInfo? {
         guard let src = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else { return nil }
         return describe(src)
+    }
+
+    func currentKeyboardLayoutID() -> String? {
+        guard let layout = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue() else { return nil }
+        return stringProperty(layout, kTISPropertyInputSourceID)
+    }
+
+    var isCurrentSourceZombieKorean: Bool {
+        KoreanLayoutHealthPolicy.isZombieKorean(
+            inputSourceID: currentInputSource()?.id,
+            layoutID: currentKeyboardLayoutID()
+        )
+    }
+
+    private func isSourceHealthyForTarget(_ info: InputSourceInfo?, targetLang: InputLanguage) -> Bool {
+        guard let info, info.language == targetLang else { return false }
+        if targetLang == .korean {
+            return !KoreanLayoutHealthPolicy.isZombieKorean(
+                inputSourceID: info.id,
+                layoutID: currentKeyboardLayoutID()
+            )
+        }
+        return true
+    }
+
+    private func isSourceHealthyForPending(
+        _ info: InputSourceInfo?,
+        targetLang: InputLanguage,
+        wasPreviouslyKorean: Bool,
+        overrideCountBefore: Int,
+        frontmostPID: pid_t,
+        forceVerifyActivation: Bool
+    ) -> Bool {
+        guard let info, info.language == targetLang else { return false }
+        guard targetLang == .korean else { return true }
+        let overrideChanged = (layoutOverridePasteboard.changeCount != overrideCountBefore)
+        let needsHeal = KoreanLayoutHealthPolicy.needsKoreanActivationHeal(
+            inputSourceID: info.id,
+            layoutID: currentKeyboardLayoutID(),
+            wasPreviouslyKorean: wasPreviouslyKorean,
+            overrideChanged: overrideChanged,
+            frontmostPID: frontmostPID,
+            verifiedKoreanPID: verifiedKoreanPID,
+            forceVerifyActivation: forceVerifyActivation
+        )
+        if !needsHeal && overrideChanged && frontmostPID > 0 && frontmostPID != getpid() {
+            verifiedKoreanPID = frontmostPID
+        }
+        return !needsHeal
+    }
+
+    private static func isConsoleScreenLockedOrUnavailable() -> Bool {
+        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else {
+            return true
+        }
+        guard (dict[kCGSessionOnConsoleKey as String] as? Bool) == true else {
+            return true
+        }
+        guard (dict[kCGSessionLoginDoneKey as String] as? Bool) == true else {
+            return true
+        }
+        if let locked = dict["CGSSessionScreenIsLocked"] as? Bool, locked {
+            return true
+        }
+        if let lockedNum = dict["CGSSessionScreenIsLocked"] as? NSNumber, lockedNum.boolValue {
+            return true
+        }
+        return false
     }
 
     func enabledKeyboardSources() -> [InputSourceInfo] {
@@ -381,9 +570,15 @@ final class LocalSwitchEngine {
         if !switcherWaker.isRunning {
             switcherWaker.checkAndWarmAsync(force: false)
         }
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let overrideBefore = layoutOverridePasteboard.changeCount
         pendingSwitchCompletion = PendingSwitch(
             gen: gen,
             targetLang: nil,
+            wasPreviouslyKorean: KoreanLayoutHealthPolicy.requiresHangulKeyboardLayout(sourceID: currentInputSource()?.id),
+            overrideCountBefore: overrideBefore,
+            frontmostPID: frontPID,
+            forceVerifyActivation: false,
             requiresDirectIPCCompletion: false,
             postedPulse: false,
             completion: completion,
@@ -425,23 +620,76 @@ final class LocalSwitchEngine {
         supersedePendingSwitch()
 
         let current = currentInputSource()
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let wasPreviouslyKorean = KoreanLayoutHealthPolicy.requiresHangulKeyboardLayout(sourceID: current?.id)
+        let overrideCountBefore = layoutOverridePasteboard.changeCount
+        lastObservedOverrideCount = overrideCountBefore
+        if targetLang != .korean {
+            lastKoreanSwitchHealthy = true
+        }
+
         let hadInFlightDirect = generationTracker.hasInFlightDirectSwitch
         let directAvailable = TSMDirectBridge.isAvailable
-        let alreadyAtTarget = (current?.language == targetLang)
+        let alreadyAtTarget = isSourceHealthyForTarget(current, targetLang: targetLang)
         let shouldForceDirect = InputSwitchPathPolicy.shouldForceDirectResync(
             forceDirectWhenAtTarget: forceDirectWhenAtTarget,
             directTSMAvailable: directAvailable
         )
+        let needsInitialHeal = (targetLang == .korean)
+            && current?.language == .korean
+            && KoreanLayoutHealthPolicy.needsKoreanActivationHeal(
+                inputSourceID: current?.id,
+                layoutID: currentKeyboardLayoutID(),
+                wasPreviouslyKorean: wasPreviouslyKorean,
+                overrideChanged: false,
+                frontmostPID: frontPID,
+                verifiedKoreanPID: verifiedKoreanPID,
+                forceVerifyActivation: forceDirectWhenAtTarget
+            )
         if let current,
            !shouldForceDirect,
+           !needsInitialHeal,
            generationTracker.canShortCircuitAlreadyAtTarget(alreadyAtTarget, hadPostedPulse: hadPostedPulse) {
+            if targetLang == .korean {
+                lastKoreanSwitchHealthy = true
+            }
             completion?(current)
             return
         }
 
         guard let targetTIS = resolveTargetTISSource(for: targetLang) else {
+            if targetLang == .korean {
+                lastKoreanSwitchHealthy = false
+            }
             completion?(current)
             return
+        }
+
+        let isHealthyNow: (InputSourceInfo?) -> Bool = { [weak self] info in
+            guard let self else { return false }
+            let healthy = self.isSourceHealthyForPending(
+                info,
+                targetLang: targetLang,
+                wasPreviouslyKorean: wasPreviouslyKorean,
+                overrideCountBefore: overrideCountBefore,
+                frontmostPID: frontPID,
+                forceVerifyActivation: forceDirectWhenAtTarget
+            )
+            if targetLang == .korean && healthy {
+                self.lastKoreanSwitchHealthy = true
+            }
+            return healthy
+        }
+        let needsHealNow: (InputSourceInfo?) -> Bool = { [weak self] info in
+            guard let self, targetLang == .korean, info?.language == .korean else { return false }
+            return !self.isSourceHealthyForPending(
+                info,
+                targetLang: .korean,
+                wasPreviouslyKorean: wasPreviouslyKorean,
+                overrideCountBefore: overrideCountBefore,
+                frontmostPID: frontPID,
+                forceVerifyActivation: forceDirectWhenAtTarget
+            )
         }
 
         let enabledList = selectableKeyboardTISSources()
@@ -462,6 +710,10 @@ final class LocalSwitchEngine {
             pendingSwitchCompletion = PendingSwitch(
                 gen: gen,
                 targetLang: targetLang,
+                wasPreviouslyKorean: wasPreviouslyKorean,
+                overrideCountBefore: overrideCountBefore,
+                frontmostPID: frontPID,
+                forceVerifyActivation: forceDirectWhenAtTarget,
                 requiresDirectIPCCompletion: false,
                 postedPulse: false,
                 completion: completion,
@@ -472,14 +724,26 @@ final class LocalSwitchEngine {
                 let verify = DispatchWorkItem { [weak self] in
                     guard let self, self.generationTracker.isCurrent(gen), self.pendingSwitchCompletion?.gen == gen else { return }
                     let nowInfo = self.currentInputSource()
-                    if nowInfo?.language == targetLang {
+                    if isHealthyNow(nowInfo) {
                         self.completePendingSwitch(expectedGeneration: gen, info: nowInfo)
+                        return
+                    }
+                    if needsHealNow(nowInfo) {
+                        self.healZombieKoreanViaTransientFocus(targetTIS: targetTIS, expectedGeneration: gen)
                         return
                     }
                     _ = TISSelectInputSource(targetTIS)
                     let afterTISWork = DispatchWorkItem { [weak self] in
-                        guard let self else { return }
-                        self.completePendingSwitch(expectedGeneration: gen, info: self.currentInputSource())
+                        guard let self, self.generationTracker.isCurrent(gen), self.pendingSwitchCompletion?.gen == gen else { return }
+                        let afterInfo = self.currentInputSource()
+                        if needsHealNow(afterInfo) {
+                            self.healZombieKoreanViaTransientFocus(targetTIS: targetTIS, expectedGeneration: gen)
+                            return
+                        }
+                        if targetLang == .korean {
+                            self.lastKoreanSwitchHealthy = isHealthyNow(afterInfo)
+                        }
+                        self.completePendingSwitch(expectedGeneration: gen, info: afterInfo)
                     }
                     self.pendingVerificationWork = afterTISWork
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.015, execute: afterTISWork)
@@ -492,12 +756,14 @@ final class LocalSwitchEngine {
         }
 
         // Primary deterministic direct TSM path (`com.apple.tsm.portname`, msg ID 7) with
-        // `TISSelectInputSource` + optional hotkey pulse safety net if a non-TSM process ignores IPC.
-        // `requiresDirectIPCCompletion: true` ensures global TIS notifications never complete this
-        // switch before direct per-process TSM IPC finishes (important for multi-PID & forced resync).
+        // `TISSelectInputSource` + optional hotkey pulse + Zombie/Detached Korean transient focus self-healing.
         pendingSwitchCompletion = PendingSwitch(
             gen: gen,
             targetLang: targetLang,
+            wasPreviouslyKorean: wasPreviouslyKorean,
+            overrideCountBefore: overrideCountBefore,
+            frontmostPID: frontPID,
+            forceVerifyActivation: forceDirectWhenAtTarget,
             requiresDirectIPCCompletion: true,
             postedPulse: false,
             completion: completion,
@@ -534,8 +800,12 @@ final class LocalSwitchEngine {
             self.pendingSwitchCompletion?.requiresDirectIPCCompletion = false
 
             let nowInfo = self.currentInputSource()
-            if !allowPulseFirst && nowInfo?.language == targetLang {
+            if !allowPulseFirst && isHealthyNow(nowInfo) {
                 self.completePendingSwitch(expectedGeneration: gen, info: nowInfo)
+                return
+            }
+            if !allowPulseFirst && needsHealNow(nowInfo) {
+                self.healZombieKoreanViaTransientFocus(targetTIS: targetTIS, expectedGeneration: gen)
                 return
             }
 
@@ -551,14 +821,26 @@ final class LocalSwitchEngine {
                     scheduleFallbackWork(0.050) { [weak self] in
                         guard let self, self.generationTracker.isCurrent(gen), self.pendingSwitchCompletion?.gen == gen else { return }
                         let afterPulse = self.currentInputSource()
-                        if afterPulse?.language == targetLang {
+                        if isHealthyNow(afterPulse) {
                             self.completePendingSwitch(expectedGeneration: gen, info: afterPulse)
+                            return
+                        }
+                        if needsHealNow(afterPulse) {
+                            self.healZombieKoreanViaTransientFocus(targetTIS: targetTIS, expectedGeneration: gen)
                             return
                         }
                         _ = TISSelectInputSource(targetTIS)
                         scheduleFallbackWork(0.015) { [weak self] in
-                            guard let self else { return }
-                            self.completePendingSwitch(expectedGeneration: gen, info: self.currentInputSource())
+                            guard let self, self.generationTracker.isCurrent(gen), self.pendingSwitchCompletion?.gen == gen else { return }
+                            let afterTIS = self.currentInputSource()
+                            if needsHealNow(afterTIS) {
+                                self.healZombieKoreanViaTransientFocus(targetTIS: targetTIS, expectedGeneration: gen)
+                                return
+                            }
+                            if targetLang == .korean {
+                                self.lastKoreanSwitchHealthy = isHealthyNow(afterTIS)
+                            }
+                            self.completePendingSwitch(expectedGeneration: gen, info: afterTIS)
                         }
                     }
                     return
@@ -569,6 +851,10 @@ final class LocalSwitchEngine {
             scheduleFallbackWork(0.015) { [weak self] in
                 guard let self, self.generationTracker.isCurrent(gen), self.pendingSwitchCompletion?.gen == gen else { return }
                 let afterTIS = self.currentInputSource()
+                if needsHealNow(afterTIS) {
+                    self.healZombieKoreanViaTransientFocus(targetTIS: targetTIS, expectedGeneration: gen)
+                    return
+                }
                 if afterTIS?.language != targetLang,
                    canFallbackPulse,
                    let hotkey = self.hotkeysSnapshot.preferredPulseHotkey {
@@ -578,11 +864,22 @@ final class LocalSwitchEngine {
                     if self.postSyntheticHotkeyPulse(hotkey) {
                         self.pendingSwitchCompletion?.postedPulse = true
                         scheduleFallbackWork(0.035) { [weak self] in
-                            guard let self else { return }
-                            self.completePendingSwitch(expectedGeneration: gen, info: self.currentInputSource())
+                            guard let self, self.generationTracker.isCurrent(gen), self.pendingSwitchCompletion?.gen == gen else { return }
+                            let finalAfterPulse = self.currentInputSource()
+                            if needsHealNow(finalAfterPulse) {
+                                self.healZombieKoreanViaTransientFocus(targetTIS: targetTIS, expectedGeneration: gen)
+                                return
+                            }
+                            if targetLang == .korean {
+                                self.lastKoreanSwitchHealthy = isHealthyNow(finalAfterPulse)
+                            }
+                            self.completePendingSwitch(expectedGeneration: gen, info: finalAfterPulse)
                         }
                         return
                     }
+                }
+                if targetLang == .korean {
+                    self.lastKoreanSwitchHealthy = isHealthyNow(afterTIS)
                 }
                 self.completePendingSwitch(expectedGeneration: gen, info: afterTIS)
             }
@@ -625,7 +922,7 @@ final class LocalSwitchEngine {
                 self.pendingVerificationWork?.cancel()
                 let settleWork = DispatchWorkItem { [weak self] in
                     guard let self, self.generationTracker.isCurrent(gen), self.pendingSwitchCompletion?.gen == gen else { return }
-                    if self.currentInputSource()?.language == targetLang {
+                    if isHealthyNow(self.currentInputSource()) {
                         finishWithFallback(false)
                         return
                     }
@@ -642,18 +939,183 @@ final class LocalSwitchEngine {
             // Direct TSM IPC (or in-process self-focused TIS) has finished: allow TIS notifications to resolve.
             self.pendingSwitchCompletion?.requiresDirectIPCCompletion = false
 
-            if self.currentInputSource()?.language == targetLang {
-                // Already landed on targetLang (~4-9ms).
+            if isHealthyNow(self.currentInputSource()) {
+                // Already landed on healthy targetLang (~4-9ms).
                 finishWithFallback(false)
                 return
             }
-            // Wait briefly for macOS TIS notification before running the TIS/pulse safety net.
+            // Wait briefly for macOS TIS / KIM_Extension Overriding keyboard before running fallback or self-heal.
             self.pendingVerificationWork?.cancel()
             let directFallback = DispatchWorkItem {
                 finishWithFallback(false)
             }
             self.pendingVerificationWork = directFallback
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.025, execute: directFallback)
+        }
+    }
+
+    /// Self-heals macOS "Zombie Korean" (`tis=2SetKorean`, `layout=ABC/US`) and detached `KIM_Extension`
+    /// decomposed-Jamo (`tis=2SetKorean`, stale `layout=2SetHangul` without `KIM_Extension` activation)
+    /// via an invisible 1x1 offscreen Cocoa `NSWindow`/`NSTextView` focus handoff (~44ms).
+    private func canSafelyContinueTransientHeal() -> Bool {
+        !IsSecureEventInputEnabled()
+            && !Self.isConsoleScreenLockedOrUnavailable()
+            && (shouldAllowTransientHeal?() ?? true)
+    }
+
+    private func healZombieKoreanViaTransientFocus(
+        targetTIS: TISInputSource,
+        expectedGeneration gen: UInt64
+    ) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard canSafelyContinueTransientHeal(),
+              !isPerformingTransientHeal,
+              (now - lastTransientHealAt) >= 0.45,
+              let prevFront = NSWorkspace.shared.frontmostApplication,
+              prevFront.processIdentifier != getpid(),
+              prevFront.activationPolicy == .regular else {
+            lastKoreanSwitchHealthy = false
+            let cur = currentInputSource()
+            completePendingSwitch(expectedGeneration: gen, info: cur)
+            if let cur { onInputSourceChanged?(cur) }
+            return
+        }
+
+        guard onWillPerformTransientHeal?(prevFront.bundleIdentifier ?? "") ?? false else {
+            lastKoreanSwitchHealthy = false
+            let cur = currentInputSource()
+            completePendingSwitch(expectedGeneration: gen, info: cur)
+            if let cur { onInputSourceChanged?(cur) }
+            return
+        }
+
+        let overrideBeforeHeal = layoutOverridePasteboard.changeCount
+        isPerformingTransientHeal = true
+        transientHealGen = gen
+        transientHealPrevFront = prevFront
+        lastTransientHealAt = now
+        pendingSwitchCompletion?.requiresDirectIPCCompletion = true
+
+        let win: NSWindow
+        let textView: NSTextView
+        if let existingWin = transientHealWindow, let existingTV = transientHealTextView {
+            win = existingWin
+            textView = existingTV
+        } else {
+            let newWin = NSWindow(
+                contentRect: NSRect(x: -10000, y: -10000, width: 1, height: 1),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            newWin.alphaValue = 0
+            newWin.isOpaque = false
+            newWin.backgroundColor = .clear
+            newWin.hasShadow = false
+            newWin.ignoresMouseEvents = true
+            newWin.isReleasedWhenClosed = false
+            newWin.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle]
+            let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: 1, height: 1))
+            newWin.contentView = tv
+            transientHealWindow = newWin
+            transientHealTextView = tv
+            win = newWin
+            textView = tv
+        }
+
+        win.makeFirstResponder(textView)
+        NSApp.activate(ignoringOtherApps: true)
+        win.makeKeyAndOrderFront(nil)
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.022) { [weak self] in
+            guard let self else {
+                win.orderOut(nil)
+                if NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() {
+                    prevFront.activate(options: [])
+                }
+                return
+            }
+            guard self.isPerformingTransientHeal,
+                  self.transientHealGen == gen,
+                  self.generationTracker.isCurrent(gen) else {
+                return
+            }
+            let ownFront = (NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid())
+            guard self.canSafelyContinueTransientHeal(), ownFront else {
+                self.lastKoreanSwitchHealthy = false
+                let safeToRestore = ownFront
+                    && !Self.isConsoleScreenLockedOrUnavailable()
+                    && (self.shouldAllowTransientHeal?() ?? true)
+                self.cancelActiveTransientHealIfNeeded(restoreFocus: safeToRestore, discardBuffered: true)
+                self.completePendingSwitch(expectedGeneration: gen, info: self.currentInputSource())
+                return
+            }
+            _ = TISSelectInputSource(targetTIS)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.022) { [weak self] in
+                guard let self else {
+                    win.orderOut(nil)
+                    if NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() {
+                        prevFront.activate(options: [])
+                    }
+                    return
+                }
+                guard self.isPerformingTransientHeal,
+                      self.transientHealGen == gen,
+                      self.generationTracker.isCurrent(gen) else {
+                    return
+                }
+                win.makeFirstResponder(nil)
+                win.orderOut(nil)
+                let ownFrontNow = (NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid())
+                let stillSafe = self.canSafelyContinueTransientHeal()
+                let restoreTarget = self.transientHealPrevFront ?? prevFront
+                guard stillSafe, ownFrontNow else {
+                    self.isPerformingTransientHeal = false
+                    self.transientHealGen = 0
+                    self.transientHealPrevFront = nil
+                    self.lastKoreanSwitchHealthy = false
+                    if ownFrontNow,
+                       !Self.isConsoleScreenLockedOrUnavailable(),
+                       (self.shouldAllowTransientHeal?() ?? true) {
+                        restoreTarget.activate(options: [])
+                    }
+                    self.onDidFinishTransientHeal?(true)
+                    self.completePendingSwitch(expectedGeneration: gen, info: self.currentInputSource())
+                    return
+                }
+                // Keep `transientHealPrevFront` intact through the 50ms settle window so
+                // `workspaceActivateObserver` recognizes `restoreTarget` re-activating as expected
+                // while still immediately aborting if the user activates a 3rd app!
+                restoreTarget.activate(options: [])
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.050) { [weak self] in
+                    guard let self,
+                          self.isPerformingTransientHeal,
+                          self.transientHealGen == gen else { return }
+                    self.isPerformingTransientHeal = false
+                    self.transientHealGen = 0
+                    self.transientHealPrevFront = nil
+                    let restoredFront = (NSWorkspace.shared.frontmostApplication?.processIdentifier == restoreTarget.processIdentifier)
+                    self.onDidFinishTransientHeal?(!restoredFront)
+                    guard self.generationTracker.isCurrent(gen) else { return }
+                    let finalInfo = self.currentInputSource()
+                    let overrideNow = self.layoutOverridePasteboard.changeCount
+                    let overrideAdvanced = (overrideNow != overrideBeforeHeal)
+                    self.lastObservedOverrideCount = overrideNow
+                    let healedOK = (finalInfo?.language == .korean)
+                        && !self.isCurrentSourceZombieKorean
+                        && overrideAdvanced
+                        && restoredFront
+                    self.lastKoreanSwitchHealthy = healedOK
+                    if healedOK {
+                        self.verifiedKoreanPID = restoreTarget.processIdentifier
+                    }
+                    self.completePendingSwitch(expectedGeneration: gen, info: finalInfo)
+                    if let finalInfo {
+                        self.rememberSource(finalInfo)
+                        self.onInputSourceChanged?(finalInfo)
+                    }
+                }
+            }
         }
     }
 

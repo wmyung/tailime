@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 WIN_DIR="$ROOT_DIR/windows"
-VERSION="${TAILIME_VERSION:-1.1.1}"
+VERSION="${TAILIME_VERSION:-1.1.2}"
 OUT_DIR="${TAILIME_OUT_DIR:-$ROOT_DIR/dist}"
 ARCH="${TAILIME_WIN_ARCH:-amd64}"
 case "$ARCH" in

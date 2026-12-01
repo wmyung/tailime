@@ -35,6 +35,8 @@ public enum KarabinerConfigParser {
         "lang2", "japanese_eisuu",
         "fn", "keyboard_fn",
         "grave_accent_and_tilde",
+        "application", "non_us_backslash",
+        "international2", "international4", "international5",
     ]
 
     /// Target key names that strongly indicate a Korean/English switch binding.
@@ -97,8 +99,10 @@ public enum KarabinerConfigParser {
         if let complex = profile["complex_modifications"] as? [String: Any],
            let rules = complex["rules"] as? [[String: Any]] {
             for rule in rules {
+                if (rule["enabled"] as? Bool) == false { continue }
                 guard let manipulators = rule["manipulators"] as? [[String: Any]] else { continue }
                 for manip in manipulators {
+                    if (manip["enabled"] as? Bool) == false { continue }
                     let fromKey = extractKeyName(from: manip["from"] as? [String: Any])
                     for listKey in ["to", "to_if_alone"] {
                         guard let actions = manip[listKey] as? [[String: Any]] else { continue }

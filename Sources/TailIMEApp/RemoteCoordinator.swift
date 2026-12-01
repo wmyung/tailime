@@ -79,6 +79,7 @@ final class RemoteCoordinator {
     // Pending incoming pairing prompts (prevent duplicate alerts from UDP retries)
     private var activePairingPromptDeviceIDs: Set<String> = []
     private var lastKnownRemoteLanguageByIP: [String: InputLanguage] = [:]
+    private var latestOutboundSetSeqByIP: [String: UInt64] = [:]
 
     var onStateUpdated: (() -> Void)?
     var onRemoteSwitchedHUD: ((String, InputLanguage?, Double?, Bool) -> Void)? // (host, lang, rttMs, isFallback)
@@ -181,8 +182,11 @@ final class RemoteCoordinator {
                             ?? lastKnownRemoteLanguageByIP[ip]
                             ?? .english
                         nextInBandCarrierKeyCode = carrierPair.keyCode(for: currentRemoteLang.toggled)
-                    } else if peer.isDirectPath {
-                        let rttSec = (peerStates[ip]?.lastRTTMs ?? 8.0) / 1000.0
+                    } else {
+                        // Arm bounded HoldGate on ALL Direct UDP paths (both direct P2P and DERP/CLI-less)
+                        // so rapid typing right after toggling never races ahead of the UDP `.set` packet.
+                        let defaultRTTMs = peer.isDirectPath ? 8.0 : 18.0
+                        let rttSec = (peerStates[ip]?.lastRTTMs ?? defaultRTTMs) / 1000.0
                         holdDuration = min(0.060, max(0.020, rttSec * 2.0 + 0.012))
                     }
                 }
@@ -485,6 +489,7 @@ final class RemoteCoordinator {
         let seq = nextSeq()
         let nonce = UInt64.random(in: 1...UInt64.max)
         let now = ProcessInfo.processInfo.systemUptime
+        latestOutboundSetSeqByIP[ip] = max(latestOutboundSetSeqByIP[ip] ?? 0, seq)
 
         let msg = WireMessage(
             cmd: .set,
@@ -493,7 +498,7 @@ final class RemoteCoordinator {
             bootSessionID: bootSessionID,
             seq: seq,
             targetLanguage: targetLang,
-            version: "1.1.1"
+            version: "1.1.2"
         )
         udpEndpoint.send(message: msg, toIP: ip, key: key, nonce: nonce)
 
@@ -534,6 +539,7 @@ final class RemoteCoordinator {
         let seq = nextSeq()
         let nonce = UInt64.random(in: 1...UInt64.max)
         let now = ProcessInfo.processInfo.systemUptime
+        latestOutboundSetSeqByIP[ip] = max(latestOutboundSetSeqByIP[ip] ?? 0, seq)
 
         let msg = WireMessage(
             cmd: .expectSet,
@@ -543,7 +549,7 @@ final class RemoteCoordinator {
             seq: seq,
             targetLanguage: targetLang,
             carrierDeadlineMs: deadlineMs,
-            version: "1.1.1"
+            version: "1.1.2"
         )
         udpEndpoint.send(message: msg, toIP: ip, key: key, nonce: nonce)
 
@@ -660,7 +666,7 @@ final class RemoteCoordinator {
             senderName: hostDisplayName,
             bootSessionID: bootSessionID,
             seq: seq,
-            version: "1.1.1"
+            version: "1.1.2"
         )
         udpEndpoint.send(message: msg, toIP: ip, key: key, nonce: nonce)
 
@@ -815,7 +821,7 @@ final class RemoteCoordinator {
                 publicKeyBase64: self.identity.publicKeyBase64,
                 pairReply: isReply,
                 senderOS: "macOS",
-                version: "1.1.1"
+                version: "1.1.2"
             )
             self.udpEndpoint.send(message: hello, toIP: trimmedIP, key: nil)
         }
@@ -921,6 +927,9 @@ final class RemoteCoordinator {
         let srcPort = incoming.sourcePort
 
         // Security rule: ONLY update a trusted peer's saved IP, OS & reachable status after constant-time HMAC authentication succeeds!
+        // Never mutate `currentLanguage` here — each validated command branch (`.pong`, `.state`, `.ack`)
+        // updates language ONLY after request/nonce matching and `RemoteStateSyncPolicy` checks succeed.
+        let hasPendingSwitchForPeer = pendingRequests.values.contains { $0.targetIP == srcIP }
         if incoming.packet.authenticated {
             settingsStore.updateTrustedPeerIP(deviceID: msg.senderDeviceID, ip: srcIP, os: msg.senderOS)
             var st = peerStates[srcIP] ?? RemotePeerRuntimeState(
@@ -930,10 +939,6 @@ final class RemoteCoordinator {
             )
             st.daemonReachable = true
             st.lastSeenAt = Date()
-            if let lang = msg.currentLanguage {
-                st.currentLanguage = lang
-                lastKnownRemoteLanguageByIP[srcIP] = lang
-            }
             peerStates[srcIP] = st
             onStateUpdated?()
         }
@@ -963,7 +968,7 @@ final class RemoteCoordinator {
                 sourceID: cur?.id,
                 ok: true,
                 senderOS: "macOS",
-                version: "1.1.1"
+                version: "1.1.2"
             )
             // Cache pong so a ping retry survives a lost pong response!
             udpEndpoint.cacheIdempotentReply(
@@ -987,7 +992,13 @@ final class RemoteCoordinator {
             let now = ProcessInfo.processInfo.systemUptime
             let rttMs = max(0.1, (now - pending.sentAt) * 1000.0)
             let lang = msg.currentLanguage ?? .english
-            lastKnownRemoteLanguageByIP[srcIP] = lang
+            let canApplyLang = RemoteStateSyncPolicy.shouldApplyIncomingLanguage(
+                command: .pong,
+                hasPendingSwitchForPeer: hasPendingSwitchForPeer
+            )
+            if canApplyLang {
+                lastKnownRemoteLanguageByIP[srcIP] = lang
+            }
 
             pending.completion?(.success((msg.senderName ?? srcIP, rttMs, lang)))
             var state = peerStates[srcIP] ?? RemotePeerRuntimeState(
@@ -996,8 +1007,10 @@ final class RemoteCoordinator {
                 ip: srcIP
             )
             state.daemonReachable = true
-            state.currentLanguage = lang
-            state.currentSourceID = msg.sourceID
+            if canApplyLang {
+                state.currentLanguage = lang
+                state.currentSourceID = msg.sourceID
+            }
             state.lastRTTMs = rttMs
             state.lastSeenAt = Date()
             peerStates[srcIP] = state
@@ -1023,7 +1036,8 @@ final class RemoteCoordinator {
 
         case .state:
             guard incoming.packet.authenticated else { return }
-            if let lang = msg.currentLanguage {
+            if let lang = msg.currentLanguage,
+               RemoteStateSyncPolicy.shouldApplyIncomingLanguage(command: .state, hasPendingSwitchForPeer: hasPendingSwitchForPeer) {
                 lastKnownRemoteLanguageByIP[srcIP] = lang
                 var state = peerStates[srcIP] ?? RemotePeerRuntimeState(
                     peerID: msg.senderDeviceID,
@@ -1035,6 +1049,7 @@ final class RemoteCoordinator {
                 state.currentSourceID = msg.sourceID
                 state.lastSeenAt = Date()
                 peerStates[srcIP] = state
+                syncTapRemoteHintSnapshot()
                 onStateUpdated?()
             }
 
@@ -1051,7 +1066,10 @@ final class RemoteCoordinator {
                 completion: { [weak self] info in
                     guard let self else { return }
                     self.flushPendingCarrierSessionHoldGate()
-                    let resultLang = info?.language ?? targetLang
+                    let actualLang = info?.language
+                    let unhealthyKorean = (targetLang == .korean)
+                        && (self.localEngine.isCurrentSourceZombieKorean || !self.localEngine.lastKoreanSwitchHealthy)
+                    let ok = !unhealthyKorean && (actualLang == targetLang)
                     let ack = WireMessage(
                         cmd: .ack,
                         senderDeviceID: self.identity.deviceID,
@@ -1059,9 +1077,9 @@ final class RemoteCoordinator {
                         bootSessionID: self.bootSessionID,
                         seq: self.nextSeq(),
                         replyToSeq: msg.seq,
-                        currentLanguage: resultLang,
-                        sourceID: info?.id,
-                        ok: true,
+                        currentLanguage: actualLang,
+                        sourceID: unhealthyKorean ? "zombie-korean-layout" : info?.id,
+                        ok: ok,
                         via: "udp"
                     )
                     self.udpEndpoint.cacheIdempotentReply(
@@ -1078,23 +1096,29 @@ final class RemoteCoordinator {
             guard incoming.packet.authenticated, let peerKey, let targetLang = msg.targetLanguage else { return }
             markPairedControllerActive()
             let now = ProcessInfo.processInfo.systemUptime
-            if lastCarrierLanguage == targetLang && (now - lastCarrierArrivalAt) < 0.12 {
+            if lastCarrierLanguage == targetLang
+                && (now - lastCarrierArrivalAt) < 0.12
+                && !localEngine.hasPendingSwitch {
                 let cur = localEngine.currentInputSource()
-                let ack = WireMessage(
-                    cmd: .ack,
-                    senderDeviceID: identity.deviceID,
-                    senderName: hostDisplayName,
-                    bootSessionID: bootSessionID,
-                    seq: nextSeq(),
-                    replyToSeq: msg.seq,
-                    currentLanguage: cur?.language ?? targetLang,
-                    sourceID: cur?.id,
-                    ok: true,
-                    via: "carrier"
-                )
-                udpEndpoint.cacheIdempotentReply(ack, forSenderDeviceID: msg.senderDeviceID, bootSessionID: msg.bootSessionID, seq: msg.seq)
-                udpEndpoint.send(message: ack, toIP: srcIP, port: srcPort, key: peerKey, nonce: incoming.packet.nonce)
-                return
+                let unhealthyKorean = (targetLang == .korean)
+                    && (localEngine.isCurrentSourceZombieKorean || !localEngine.lastKoreanSwitchHealthy)
+                if !unhealthyKorean && cur?.language == targetLang {
+                    let ack = WireMessage(
+                        cmd: .ack,
+                        senderDeviceID: identity.deviceID,
+                        senderName: hostDisplayName,
+                        bootSessionID: bootSessionID,
+                        seq: nextSeq(),
+                        replyToSeq: msg.seq,
+                        currentLanguage: cur?.language ?? targetLang,
+                        sourceID: cur?.id,
+                        ok: true,
+                        via: "carrier"
+                    )
+                    udpEndpoint.cacheIdempotentReply(ack, forSenderDeviceID: msg.senderDeviceID, bootSessionID: msg.bootSessionID, seq: msg.seq)
+                    udpEndpoint.send(message: ack, toIP: srcIP, port: srcPort, key: peerKey, nonce: incoming.packet.nonce)
+                    return
+                }
             }
 
             pendingExpectWork?.cancel()
@@ -1102,23 +1126,29 @@ final class RemoteCoordinator {
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 let nowCheck = ProcessInfo.processInfo.systemUptime
-                if self.lastCarrierLanguage == targetLang && (nowCheck - self.lastCarrierArrivalAt) < (deadlineSec + 0.08) {
+                if self.lastCarrierLanguage == targetLang
+                    && (nowCheck - self.lastCarrierArrivalAt) < (deadlineSec + 0.08)
+                    && !self.localEngine.hasPendingSwitch {
                     let cur = self.localEngine.currentInputSource()
-                    let ack = WireMessage(
-                        cmd: .ack,
-                        senderDeviceID: self.identity.deviceID,
-                        senderName: self.hostDisplayName,
-                        bootSessionID: self.bootSessionID,
-                        seq: self.nextSeq(),
-                        replyToSeq: msg.seq,
-                        currentLanguage: cur?.language ?? targetLang,
-                        sourceID: cur?.id,
-                        ok: true,
-                        via: "carrier"
-                    )
-                    self.udpEndpoint.cacheIdempotentReply(ack, forSenderDeviceID: msg.senderDeviceID, bootSessionID: msg.bootSessionID, seq: msg.seq)
-                    self.udpEndpoint.send(message: ack, toIP: srcIP, port: srcPort, key: peerKey, nonce: incoming.packet.nonce)
-                    return
+                    let unhealthyKorean = (targetLang == .korean)
+                        && (self.localEngine.isCurrentSourceZombieKorean || !self.localEngine.lastKoreanSwitchHealthy)
+                    if !unhealthyKorean && cur?.language == targetLang {
+                        let ack = WireMessage(
+                            cmd: .ack,
+                            senderDeviceID: self.identity.deviceID,
+                            senderName: self.hostDisplayName,
+                            bootSessionID: self.bootSessionID,
+                            seq: self.nextSeq(),
+                            replyToSeq: msg.seq,
+                            currentLanguage: cur?.language ?? targetLang,
+                            sourceID: cur?.id,
+                            ok: true,
+                            via: "carrier"
+                        )
+                        self.udpEndpoint.cacheIdempotentReply(ack, forSenderDeviceID: msg.senderDeviceID, bootSessionID: msg.bootSessionID, seq: msg.seq)
+                        self.udpEndpoint.send(message: ack, toIP: srcIP, port: srcPort, key: peerKey, nonce: incoming.packet.nonce)
+                        return
+                    }
                 }
                 self.localEngine.switchTo(
                     language: targetLang,
@@ -1127,6 +1157,10 @@ final class RemoteCoordinator {
                     completion: { [weak self] info in
                         guard let self else { return }
                         self.flushPendingCarrierSessionHoldGate()
+                        let actualLang = info?.language
+                        let unhealthyKorean = (targetLang == .korean)
+                            && (self.localEngine.isCurrentSourceZombieKorean || !self.localEngine.lastKoreanSwitchHealthy)
+                        let ok = !unhealthyKorean && (actualLang == targetLang)
                         let ack = WireMessage(
                             cmd: .ack,
                             senderDeviceID: self.identity.deviceID,
@@ -1134,9 +1168,9 @@ final class RemoteCoordinator {
                             bootSessionID: self.bootSessionID,
                             seq: self.nextSeq(),
                             replyToSeq: msg.seq,
-                            currentLanguage: info?.language ?? targetLang,
-                            sourceID: info?.id,
-                            ok: true,
+                            currentLanguage: actualLang,
+                            sourceID: unhealthyKorean ? "zombie-korean-layout" : info?.id,
+                            ok: ok,
                             via: "udp-fallback"
                         )
                         self.udpEndpoint.cacheIdempotentReply(ack, forSenderDeviceID: msg.senderDeviceID, bootSessionID: msg.bootSessionID, seq: msg.seq)
@@ -1174,7 +1208,20 @@ final class RemoteCoordinator {
             } else {
                 resultLang = peerStates[srcIP]?.currentLanguage ?? lastKnownRemoteLanguageByIP[srcIP] ?? .english
             }
-            lastKnownRemoteLanguageByIP[srcIP] = resultLang
+            let remainingLatestSeq = pendingRequests.values
+                .filter { $0.targetIP == srcIP }
+                .map(\.seq)
+                .max()
+            let latestKnownSwitchSeq = max(latestOutboundSetSeqByIP[srcIP] ?? 0, remainingLatestSeq ?? 0)
+            let canApplyAckLang = RemoteStateSyncPolicy.shouldApplyIncomingLanguage(
+                command: .ack,
+                hasPendingSwitchForPeer: remainingLatestSeq != nil,
+                replyToSeq: replyTo,
+                latestSwitchSeqForPeer: latestKnownSwitchSeq > 0 ? latestKnownSwitchSeq : nil
+            )
+            if canApplyAckLang {
+                lastKnownRemoteLanguageByIP[srcIP] = resultLang
+            }
 
             if ackOK && msg.via == "udp-fallback" {
                 let bundle = currentRemoteContext.bundleID
@@ -1190,8 +1237,10 @@ final class RemoteCoordinator {
                 ip: srcIP
             )
             state.daemonReachable = true
-            state.currentLanguage = resultLang
-            state.currentSourceID = msg.sourceID
+            if canApplyAckLang {
+                state.currentLanguage = resultLang
+                state.currentSourceID = msg.sourceID
+            }
             state.lastRTTMs = rttMs
             state.lastSeenAt = Date()
             peerStates[srcIP] = state
@@ -1207,6 +1256,8 @@ final class RemoteCoordinator {
                         reason = "전환 차단됨 (상대 관리자 권한 창)"
                     } else if msg.sourceID == "secure-desktop" {
                         reason = "전환 차단됨 (보안/잠금 화면)"
+                    } else if msg.sourceID == "zombie-korean-layout" {
+                        reason = "한글 레이아웃 미동기화 (앱 창 클릭 후 재시도)"
                     } else {
                         reason = "원격 전환 실패 (상태 미변경)"
                     }

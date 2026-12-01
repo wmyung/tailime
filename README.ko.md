@@ -8,7 +8,7 @@
 [![Arch](https://img.shields.io/badge/arch-macOS%20Universal%20%7C%20Windows%20x64-blue)](https://github.com/wmyung/tailime/releases/latest)
 [![Dependencies](https://img.shields.io/badge/dependencies-zero%20external%20packages-brightgreen)](#소스에서-빌드)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
-[![Download](https://img.shields.io/badge/Release-v1.1.1-0071e3)](https://github.com/wmyung/tailime/releases/tag/v1.1.1)
+[![Download](https://img.shields.io/badge/Release-v1.1.2-0071e3)](https://github.com/wmyung/tailime/releases/tag/v1.1.2)
 
 ---
 
@@ -23,23 +23,23 @@ Mac과 Windows를 함께 쓰며 **RustDesk·RDP(원격 데스크톱/Windows App)
 
 ---
 
-## 바로 다운로드 & 설치 (`v1.1.1`)
+## 바로 다운로드 & 설치 (`v1.1.2`)
 
 ### macOS 설치파일 (Universal `arm64` + `x86_64`)
-- **원클릭 설치 패키지 (`.pkg`):** **[TailIME-1.1.1-macos.pkg](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-macos.pkg)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-macos.pkg.sha256))
-- **디스크 이미지 (`.dmg`):** **[TailIME-1.1.1-macos.dmg](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-macos.dmg)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-macos.dmg.sha256))
-- **포터블 압축파일 (`.zip`):** **[TailIME-1.1.1-macos.zip](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-macos.zip)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-macos.zip.sha256))
+- **원클릭 설치 패키지 (`.pkg`):** **[TailIME-1.1.2-macos.pkg](https://github.com/wmyung/tailime/releases/download/v1.1.2/TailIME-1.1.2-macos.pkg)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.2/TailIME-1.1.2-macos.pkg.sha256))
+- **디스크 이미지 (`.dmg`):** **[TailIME-1.1.2-macos.dmg](https://github.com/wmyung/tailime/releases/download/v1.1.2/TailIME-1.1.2-macos.dmg)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.2/TailIME-1.1.2-macos.dmg.sha256))
+- **포터블 압축파일 (`.zip`):** **[TailIME-1.1.2-macos.zip](https://github.com/wmyung/tailime/releases/download/v1.1.2/TailIME-1.1.2-macos.zip)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.2/TailIME-1.1.2-macos.zip.sha256))
 
 ```bash
-unzip TailIME-1.1.1-macos.zip
-cd TailIME-1.1.1
+unzip TailIME-1.1.2-macos.zip
+cd TailIME-1.1.2
 ./install.sh --link-cli
 ```
 
 ### Windows 10 / 11 설치파일 (`x64`)
-- **GUI 설치 프로그램 (`.exe`):** **[TailIME-1.1.1-windows-x64-setup.exe](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-windows-x64-setup.exe)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-windows-x64-setup.exe.sha256))
+- **GUI 설치 프로그램 (`.exe`):** **[TailIME-1.1.2-windows-x64-setup.exe](https://github.com/wmyung/tailime/releases/download/v1.1.2/TailIME-1.1.2-windows-x64-setup.exe)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.2/TailIME-1.1.2-windows-x64-setup.exe.sha256))
   - `%LOCALAPPDATA%\TailIME\`에 설치되며 시작 메뉴 바로가기, 자동 실행, Windows 앱 제거 항목, 사용자 `PATH`(`tailime-ctl.exe`), Tailscale 전용 방화벽 규칙(UDP `39418`, `100.64.0.0/10`·`fd7a:115c:a1e0::/48` 한정)을 자동으로 등록합니다.
-- **포터블 압축파일 (`.zip`):** **[TailIME-1.1.1-windows-x64.zip](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-windows-x64.zip)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-windows-x64.zip.sha256))
+- **포터블 압축파일 (`.zip`):** **[TailIME-1.1.2-windows-x64.zip](https://github.com/wmyung/tailime/releases/download/v1.1.2/TailIME-1.1.2-windows-x64.zip)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.2/TailIME-1.1.2-windows-x64.zip.sha256))
 
 ```powershell
 # 포터블 ZIP 설치 (PowerShell)

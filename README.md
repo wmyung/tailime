@@ -9,7 +9,7 @@
 [![Runtime](https://img.shields.io/badge/runtime-native%20Swift%20%2B%20Go-orange)](#architecture)
 [![Dependencies](https://img.shields.io/badge/dependencies-zero%20external%20packages-brightgreen)](#build-from-source)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
-[![Download](https://img.shields.io/badge/Release-v1.1.1-0071e3)](https://github.com/wmyung/tailime/releases/tag/v1.1.1)
+[![Download](https://img.shields.io/badge/Release-v1.1.2-0071e3)](https://github.com/wmyung/tailime/releases/tag/v1.1.2)
 
 ---
 
@@ -22,23 +22,23 @@ Install `TailIME` on both machines (macOS or Windows), pair in 10 seconds with a
 
 ---
 
-## Direct Download (`v1.1.1`)
+## Direct Download (`v1.1.2`)
 
 ### macOS (Universal `arm64` + `x86_64`)
-- **Installer (`.pkg`):** **[TailIME-1.1.1-macos.pkg](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-macos.pkg)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-macos.pkg.sha256))
-- **Disk Image (`.dmg`):** **[TailIME-1.1.1-macos.dmg](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-macos.dmg)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-macos.dmg.sha256))
-- **Portable Archive (`.zip`):** **[TailIME-1.1.1-macos.zip](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-macos.zip)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-macos.zip.sha256))
+- **Installer (`.pkg`):** **[TailIME-1.1.2-macos.pkg](https://github.com/wmyung/tailime/releases/download/v1.1.2/TailIME-1.1.2-macos.pkg)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.2/TailIME-1.1.2-macos.pkg.sha256))
+- **Disk Image (`.dmg`):** **[TailIME-1.1.2-macos.dmg](https://github.com/wmyung/tailime/releases/download/v1.1.2/TailIME-1.1.2-macos.dmg)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.2/TailIME-1.1.2-macos.dmg.sha256))
+- **Portable Archive (`.zip`):** **[TailIME-1.1.2-macos.zip](https://github.com/wmyung/tailime/releases/download/v1.1.2/TailIME-1.1.2-macos.zip)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.2/TailIME-1.1.2-macos.zip.sha256))
 
 ```bash
-unzip TailIME-1.1.1-macos.zip
-cd TailIME-1.1.1
+unzip TailIME-1.1.2-macos.zip
+cd TailIME-1.1.2
 ./install.sh --link-cli
 ```
 
 ### Windows 10 / 11 (`x64`)
-- **GUI Installer (`.exe`):** **[TailIME-1.1.1-windows-x64-setup.exe](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-windows-x64-setup.exe)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-windows-x64-setup.exe.sha256))
+- **GUI Installer (`.exe`):** **[TailIME-1.1.2-windows-x64-setup.exe](https://github.com/wmyung/tailime/releases/download/v1.1.2/TailIME-1.1.2-windows-x64-setup.exe)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.2/TailIME-1.1.2-windows-x64-setup.exe.sha256))
   - Installs to `%LOCALAPPDATA%\TailIME\`, adds Start Menu shortcut, auto-start, Installed Apps uninstall entry, User `PATH` (`tailime-ctl.exe`), and offers a scoped Windows Defender Firewall rule (UDP `39418` restricted to Tailscale `100.64.0.0/10` and `fd7a:115c:a1e0::/48` only).
-- **Portable Archive (`.zip`):** **[TailIME-1.1.1-windows-x64.zip](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-windows-x64.zip)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-windows-x64.zip.sha256))
+- **Portable Archive (`.zip`):** **[TailIME-1.1.2-windows-x64.zip](https://github.com/wmyung/tailime/releases/download/v1.1.2/TailIME-1.1.2-windows-x64.zip)** ([SHA-256](https://github.com/wmyung/tailime/releases/download/v1.1.2/TailIME-1.1.2-windows-x64.zip.sha256))
 
 ```powershell
 # PowerShell install from portable ZIP (removes Mark-of-the-Web automatically)
@@ -111,8 +111,8 @@ flowchart LR
 
 ### 1. Install on Both Machines (macOS & Windows)
 
-- **macOS:** Run **[TailIME-1.1.1-macos.pkg](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-macos.pkg)**, drag from **[TailIME-1.1.1-macos.dmg](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-macos.dmg)**, or run `./install.sh --link-cli` from `TailIME-1.1.1-macos.zip`, then grant **Accessibility** permission under **System Settings → Privacy & Security → Accessibility → TailIME**.
-- **Windows 10/11:** Run **[TailIME-1.1.1-windows-x64-setup.exe](https://github.com/wmyung/tailime/releases/download/v1.1.1/TailIME-1.1.1-windows-x64-setup.exe)** (or `powershell -ExecutionPolicy Bypass -File .\install.ps1 -AddFirewall` from the portable ZIP) and approve the Tailscale-scoped UDP `39418` firewall rule when prompted.
+- **macOS:** Run **[TailIME-1.1.2-macos.pkg](https://github.com/wmyung/tailime/releases/download/v1.1.2/TailIME-1.1.2-macos.pkg)**, drag from **[TailIME-1.1.2-macos.dmg](https://github.com/wmyung/tailime/releases/download/v1.1.2/TailIME-1.1.2-macos.dmg)**, or run `./install.sh --link-cli` from `TailIME-1.1.2-macos.zip`, then grant **Accessibility** permission under **System Settings → Privacy & Security → Accessibility → TailIME**.
+- **Windows 10/11:** Run **[TailIME-1.1.2-windows-x64-setup.exe](https://github.com/wmyung/tailime/releases/download/v1.1.2/TailIME-1.1.2-windows-x64-setup.exe)** (or `powershell -ExecutionPolicy Bypass -File .\install.ps1 -AddFirewall` from the portable ZIP) and approve the Tailscale-scoped UDP `39418` firewall rule when prompted.
 
 > **Developer Tip (Keep Accessibility Permission Across Rebuilds):** Run `./scripts/setup-local-cert.sh` once to create a local code-signing certificate in your Login Keychain, then build with `CODESIGN_IDENTITY="TailIME Local Signing" ./scripts/package-dist.sh`.
 

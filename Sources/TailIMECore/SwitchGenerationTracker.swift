@@ -156,3 +156,77 @@ public enum InputSwitchPathPolicy {
         return pendingTarget == nil || reportedLanguage == pendingTarget
     }
 }
+
+/// Pure detector for macOS "Zombie Korean" (`tis=2SetKorean`, `layout=ABC/US`) and detached
+/// `KIM_Extension` decomposed-Jamo (`tis=2SetKorean`, stale `layout=2SetHangul` from another app
+/// without `KIM_Extension` activation) states on Electron/Chromium/ViewBridge apps.
+public enum KoreanLayoutHealthPolicy {
+    /// Returns true for Apple Korean input modes that require `KIM_Extension` to override
+    /// the active keyboard layout to a Hangul layout (`*Hangul`).
+    /// Romaja modes (`GongjinCheongRomaja`, `HNCRomaja`) legitimately keep a Latin layout.
+    public static func requiresHangulKeyboardLayout(sourceID: String?) -> Bool {
+        guard let id = sourceID?.lowercased(), !id.isEmpty else { return false }
+        guard id.hasPrefix("com.apple.inputmethod.korean.") else { return false }
+        return !id.contains("romaja")
+    }
+
+    /// Returns true when the reported input source is a Hangul-layout Korean mode,
+    /// yet the active keyboard layout is still a non-Hangul layout (e.g., `com.apple.keylayout.ABC`).
+    public static func isZombieKorean(inputSourceID: String?, layoutID: String?) -> Bool {
+        guard requiresHangulKeyboardLayout(sourceID: inputSourceID) else { return false }
+        guard let layout = layoutID?.lowercased(), !layout.isEmpty else { return false }
+        return !layout.contains("hangul") && !layout.contains("korean")
+    }
+
+    /// Returns true when switching to a Hangul-layout Korean mode requires transient focus healing:
+    /// 1. Zombie Korean layout (`tis=2SetKorean` while `layout=ABC/US`, causing English output), OR
+    /// 2. Detached `KIM_Extension` after an app switch (`(!wasPreviouslyKorean || forceVerifyActivation)`,
+    ///    `frontmostPID != verifiedKoreanPID`, and `AppleKeyboardLayoutOverridePasteboard.changeCount`
+    ///    did NOT advance — causing raw decomposed Compatibility Jamo like `ㅇㅣ ㅊㅐㅌㅣㅇ`).
+    public static func needsKoreanActivationHeal(
+        inputSourceID: String?,
+        layoutID: String?,
+        wasPreviouslyKorean: Bool,
+        overrideChanged: Bool,
+        frontmostPID: Int32,
+        verifiedKoreanPID: Int32,
+        forceVerifyActivation: Bool = false
+    ) -> Bool {
+        guard requiresHangulKeyboardLayout(sourceID: inputSourceID) else { return false }
+        if isZombieKorean(inputSourceID: inputSourceID, layoutID: layoutID) {
+            return true
+        }
+        if (!wasPreviouslyKorean || forceVerifyActivation)
+            && !overrideChanged
+            && frontmostPID > 0
+            && frontmostPID != verifiedKoreanPID {
+            return true
+        }
+        return false
+    }
+}
+
+/// Pure sender-side synchronization guard preventing unsolicited `.state`, delayed `.pong`,
+/// or older out-of-order `.ack` packets from overwriting an optimistic or newer language target
+/// (both while a newer `.set`/`.expectSet` is in flight and after a newer `.ack` has already completed).
+public enum RemoteStateSyncPolicy {
+    public static func shouldApplyIncomingLanguage(
+        command: WireCommand,
+        hasPendingSwitchForPeer: Bool,
+        replyToSeq: UInt64? = nil,
+        latestSwitchSeqForPeer: UInt64? = nil
+    ) -> Bool {
+        switch command {
+        case .state, .pong:
+            return !hasPendingSwitchForPeer
+        case .ack:
+            if let latest = latestSwitchSeqForPeer {
+                guard let reply = replyToSeq else { return false }
+                return reply >= latest
+            }
+            return true
+        default:
+            return !hasPendingSwitchForPeer
+        }
+    }
+}

@@ -27,7 +27,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let tabView = NSTabView()
 
     // Header
-    private let headerVersionLabel = NSTextField(labelWithString: "v1.1.1")
+    private let headerVersionLabel = NSTextField(labelWithString: "v1.1.2")
     private let statusPillContainer = NSView()
     private let statusPillLabel = NSTextField(labelWithString: "")
 
@@ -259,7 +259,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         optionalHIDCheck.state = (settings.optionalHIDRemapEnabled && !karabinerRunning) ? .on : .off
         optionalHIDCheck.isEnabled = !karabinerRunning
         optionalHIDNote.stringValue = karabinerRunning
-            ? "Karabiner-Elements 실행 중이므로 충돌 방지를 위해 내장 HID 리매핑이 자동 잠금되었습니다."
+            ? "Karabiner-Elements 실행 중이므로 충돌 방지를 위해 내장 HID 리매핑이 일시 중지되었습니다 (Karabiner 한영 규칙이 없으면 선택한 보조 키의 단독 탭으로 자동 대체 동작)."
             : "Karabiner 없이 우측 Command를 즉시 전환(keyDown)으로 쓰고 싶을 때만 켜세요."
 
         let trigLines = activeTriggers.map { "  • \($0.label)  [\($0.origin.rawValue)]" }.joined(separator: "\n")

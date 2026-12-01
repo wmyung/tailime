@@ -45,6 +45,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var activeTriggers: [TriggerSpec] = []
     private var currentLocalHoldGen: UInt64 = 0
     private var currentSessionHoldGen: UInt64 = 0
+    private var transientHealHIDHoldGen: UInt64 = 0
+    private var transientHealSessionHoldGen: UInt64 = 0
+    private var hidRemapAppliedCount: Int = 0
+    private var lastReconciledKarabinerRunning: Bool?
+    private var healthTickCount: UInt64 = 0
+    private var triggerPollInFlight = false
 
     private var tailscaleTimer: Timer?
     private var healthTimer: Timer?
@@ -78,6 +84,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupSystemNotifications()
         startTimers()
         reconcileHIDRemapper()
+        reloadTriggersAndKarabiner()
         refreshAllUI()
 
         // Load persistent Curve25519 identity from Keychain asynchronously (non-destructive if ACL is denied/cancelled).
@@ -85,6 +92,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        localEngine.stopObservingInputSourceNotifications()
         tapController.stop()
         udpEndpoint.stop()
         sessionWatcher.stop()
@@ -99,11 +107,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.udpEndpoint.updatePort(self.settingsStore.settings.udpPort)
-                self.reloadTriggersAndKarabiner()
                 self.reconcileHIDRemapper()
+                self.reloadTriggersAndKarabiner()
                 self.sessionWatcher.refreshNow(reattachAX: false)
                 self.refreshAllUI()
             }
+        }
+
+        localEngine.onWillPerformTransientHeal = { [weak self] _ in
+            guard let self else { return false }
+            // Synchronously extend BOTH HID & Session HoldGates past the ~94ms heal/settle window
+            // (with discard-on-timeout) BEFORE activating the invisible offscreen NSTextView.
+            // If arming fails or times out, abort the heal instead of opening an unguarded window!
+            guard let gens = self.tapController.armHoldGatesForTransientHeal(maxDuration: 0.220) else {
+                return false
+            }
+            self.transientHealHIDHoldGen = gens.hidGen
+            self.transientHealSessionHoldGen = gens.sessionGen
+            return true
+        }
+
+        localEngine.onDidFinishTransientHeal = { [weak self] discardBuffered in
+            guard let self else { return }
+            let reason: HoldGate<CGEvent>.FlushReason = discardBuffered ? .focusChanged : .completed
+            if self.transientHealHIDHoldGen != 0 {
+                let gen = self.transientHealHIDHoldGen
+                self.transientHealHIDHoldGen = 0
+                self.tapController.flushHoldGateAsync(reason: reason, expectedGeneration: gen, discard: discardBuffered)
+            }
+            if self.transientHealSessionHoldGen != 0 {
+                let sgen = self.transientHealSessionHoldGen
+                self.transientHealSessionHoldGen = 0
+                self.tapController.flushSessionHoldGateAsync(reason: reason, expectedGeneration: sgen, discard: discardBuffered)
+            }
+        }
+
+        localEngine.shouldAllowTransientHeal = { [weak self] in
+            guard let self else { return false }
+            return !self.sessionWatcher.currentContext.hasActiveRemoteSession
         }
 
         settingsStore.onTrustedPeersChanged = { [weak self] _ in
@@ -399,7 +440,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         activeTriggers = TriggerResolver.resolveActiveTriggers(
             settings: settings,
             systemHotkeys: hotkeys,
-            karabiner: karabinerDiscovery
+            karabiner: karabinerDiscovery,
+            hidRemapActive: hidRemapAppliedCount > 0
         )
         let safeCarrier = TriggerResolver.safeCarrierPair(
             preferred: settings.carrierPair,
@@ -423,11 +465,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func reconcileHIDRemapper() {
         let s = settingsStore.settings
-        _ = hidRemapper.reconcile(
+        let karabinerRunning = HIDRemapper.isKarabinerRunning()
+        lastReconciledKarabinerRunning = karabinerRunning
+        let prevActive = hidRemapAppliedCount > 0
+        let status = hidRemapper.reconcile(
             enabled: s.enabled && !paused && s.optionalHIDRemapEnabled,
             sourceUsage: s.optionalHIDSourceUsage,
             targetKeyCode: s.optionalHIDTargetKeyCode
         )
+        hidRemapAppliedCount = status.appliedCount
+        if prevActive != (hidRemapAppliedCount > 0) {
+            reloadTriggersAndKarabiner()
+        }
     }
 
     private func refreshTailscaleAsync(probePaired: Bool, onComplete: ((String) -> Void)? = nil) {
@@ -535,6 +584,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if prevSecure != secureInputAppName {
             refreshAllUI()
         }
+
+        // Poll Karabiner process state (~2s) and macOS symbolic hotkeys / Karabiner config (~6s)
+        // off-main so switching Karabiner rules or system shortcuts takes effect without restart.
+        healthTickCount &+= 1
+        let shouldPollConfig = (healthTickCount % 3 == 0)
+        if !triggerPollInFlight {
+            triggerPollInFlight = true
+            let prevHotkeys = localEngine.currentHotkeys
+            let prevKarabiner = karabinerDiscovery
+            let prevKarabinerRunning = lastReconciledKarabinerRunning
+            let newlyWatched = shouldPollConfig ? settingsStore.ensureKarabinerDirectoryWatcherStarted() : false
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                let nowKarabinerRunning = HIDRemapper.isKarabinerRunning()
+                let latestHotkeys = shouldPollConfig ? SymbolicHotkeysParser.readSystem() : prevHotkeys
+                let latestKarabiner = shouldPollConfig ? KarabinerConfigParser.loadDefault() : prevKarabiner
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.triggerPollInFlight = false
+                    let karabinerStateChanged = (prevKarabinerRunning != nowKarabinerRunning)
+                    let configChanged = shouldPollConfig && (newlyWatched || latestHotkeys != prevHotkeys || latestKarabiner != prevKarabiner)
+                    if karabinerStateChanged {
+                        self.reconcileHIDRemapper()
+                    }
+                    if karabinerStateChanged || configChanged {
+                        self.reloadTriggersAndKarabiner()
+                        self.refreshAllUI()
+                    }
+                }
+            }
+        }
     }
 
     private func loadKeychainIdentityAsync(activateForPrompt: Bool) {
@@ -603,7 +682,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let conflicts = self.detectConflictingIMEApps()
                 return [
                     "ok": true,
-                    "version": "1.1.1",
+                    "version": "1.1.2",
                     "enabled": self.settingsStore.settings.enabled,
                     "paused": self.paused,
                     "accessibility": AXIsProcessTrusted(),
@@ -613,6 +692,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     "keychainLoading": self.keychainLoading,
                     "keychainError": self.keychainErrorStatus.map(Int.init) ?? 0,
                     "localSource": cur?.id ?? "",
+                    "localLayout": self.localEngine.currentKeyboardLayoutID() ?? "",
+                    "zombieKorean": self.localEngine.isCurrentSourceZombieKorean,
                     "localLang": cur?.language.rawValue ?? "unknown",
                     "triggers": self.activeTriggers.map(\.label),
                     "boundUDP": self.boundUDPAddresses,
@@ -799,7 +880,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let diag = DiagnosticsSummary(
-            version: "1.1.1",
+            version: "1.1.2",
             enabled: settings.enabled,
             paused: paused,
             hidTapActive: hidTapActive,

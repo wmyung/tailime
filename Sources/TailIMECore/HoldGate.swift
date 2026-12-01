@@ -48,6 +48,7 @@ public struct HoldGate<Event> {
     public private(set) var armedAt: TimeInterval = 0
     public private(set) var deadlineAt: TimeInterval = 0
     public private(set) var generation: UInt64 = 0
+    private var discardOnAutoFlush: Bool = false
     private var queue: [HoldGateEntry<Event>] = []
 
     public var count: Int { queue.count }
@@ -57,12 +58,19 @@ public struct HoldGate<Event> {
     }
 
     /// Arms the hold gate for at most `maxDuration` seconds. Returns the new generation token.
+    /// Pass `discardOnAutoFlush: true` when holding events across a transient hidden-window focus
+    /// handoff so a deadline/capacity auto-flush can NEVER replay buffered typing into the hidden window.
     @discardableResult
-    public mutating func arm(now: TimeInterval, maxDuration: TimeInterval) -> UInt64 {
+    public mutating func arm(
+        now: TimeInterval,
+        maxDuration: TimeInterval,
+        discardOnAutoFlush: Bool = false
+    ) -> UInt64 {
         generation &+= 1
         isArmed = true
         armedAt = now
         deadlineAt = now + max(0.005, maxDuration)
+        self.discardOnAutoFlush = discardOnAutoFlush
         return generation
     }
 
@@ -81,13 +89,15 @@ public struct HoldGate<Event> {
         }
         let entry = HoldGateEntry(event: event, kind: kind, keyCode: keyCode)
         if now >= deadlineAt {
-            var flushed = flush(reason: .timeout)
-            flushed.append(event)
+            let discard = discardOnAutoFlush
+            queue.append(entry)
+            let flushed = flush(reason: .timeout, discard: discard)
             return (true, flushed)
         }
         queue.append(entry)
         if queue.count >= maxBufferedEvents {
-            let flushed = flush(reason: .capacityReached)
+            let discard = discardOnAutoFlush
+            let flushed = flush(reason: .capacityReached, discard: discard)
             return (true, flushed)
         }
         return (true, nil)
@@ -102,6 +112,7 @@ public struct HoldGate<Event> {
         isArmed = false
         armedAt = 0
         deadlineAt = 0
+        discardOnAutoFlush = false
         let items = queue
         queue.removeAll(keepingCapacity: true)
 

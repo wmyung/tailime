@@ -215,3 +215,36 @@ rapidDone:
 		t.Fatalf("stale lower seq=3 overwrote seq=5! got %s", got)
 	}
 }
+
+func TestShouldApplyIncomingLanguage(t *testing.T) {
+	seq10 := uint64(10)
+	seq11 := uint64(11)
+
+	if shouldApplyIncomingLanguage(core.CmdState, true, nil, 11) {
+		t.Fatal("expected CmdState to be blocked while a switch is pending")
+	}
+	if !shouldApplyIncomingLanguage(core.CmdState, false, nil, 0) {
+		t.Fatal("expected CmdState to apply when no switch is pending")
+	}
+	if shouldApplyIncomingLanguage(core.CmdPong, true, &seq10, 11) {
+		t.Fatal("expected delayed CmdPong to be blocked while a switch is pending")
+	}
+	if !shouldApplyIncomingLanguage(core.CmdPong, false, &seq10, 0) {
+		t.Fatal("expected CmdPong to apply when no switch is pending")
+	}
+	if shouldApplyIncomingLanguage(core.CmdAck, true, &seq10, 11) {
+		t.Fatal("expected older CmdAck (seq 10) to be blocked while newer seq 11 is pending")
+	}
+	if shouldApplyIncomingLanguage(core.CmdAck, false, &seq10, 11) {
+		t.Fatal("expected older CmdAck (seq 10) to remain blocked even after newer seq 11 already completed")
+	}
+	if !shouldApplyIncomingLanguage(core.CmdAck, true, &seq11, 11) {
+		t.Fatal("expected latest CmdAck (seq 11) to apply")
+	}
+	if !shouldApplyIncomingLanguage(core.CmdAck, false, &seq11, 11) {
+		t.Fatal("expected latest CmdAck (seq 11) to apply when no pending switch remains")
+	}
+	if !shouldApplyIncomingLanguage(core.CmdAck, false, &seq10, 0) {
+		t.Fatal("expected CmdAck to apply when no prior outbound set seq is tracked")
+	}
+}

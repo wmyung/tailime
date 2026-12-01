@@ -82,9 +82,10 @@ type Coordinator struct {
 	seqCounter         atomic.Uint64
 	paused             atomic.Bool
 	snapshot           *core.TailscaleStatusSnapshot
-	peerStates         map[string]core.RemotePeerRuntimeState
-	lastKnownLangByIP  map[string]core.InputLanguage
-	pendingSets        map[uint64]*pendingSetReq
+	peerStates               map[string]core.RemotePeerRuntimeState
+	lastKnownLangByIP        map[string]core.InputLanguage
+	latestOutboundSetSeqByIP map[string]uint64
+	pendingSets              map[uint64]*pendingSetReq
 	pendingPings       map[uint64]*pendingPingReq
 	activePairPrompts  map[string]bool
 	currentRemoteCtx   core.ActiveRemoteContext
@@ -128,9 +129,10 @@ func New(
 		ime:               ime,
 		hook:              hook,
 		udp:               udp,
-		peerStates:        make(map[string]core.RemotePeerRuntimeState),
-		lastKnownLangByIP: make(map[string]core.InputLanguage),
-		pendingSets:       make(map[uint64]*pendingSetReq),
+		peerStates:               make(map[string]core.RemotePeerRuntimeState),
+		lastKnownLangByIP:        make(map[string]core.InputLanguage),
+		latestOutboundSetSeqByIP: make(map[string]uint64),
+		pendingSets:              make(map[uint64]*pendingSetReq),
 		pendingPings:      make(map[uint64]*pendingPingReq),
 		activePairPrompts:  make(map[string]bool),
 		lastEnqueuedSetSeq: make(map[string]uint64),
@@ -630,6 +632,9 @@ func (c *Coordinator) sendDirectSet(targetLang core.InputLanguage, targetDeviceI
 		sentAt:         time.Now(),
 	}
 	c.mu.Lock()
+	if seq > c.latestOutboundSetSeqByIP[ip] {
+		c.latestOutboundSetSeqByIP[ip] = seq
+	}
 	req.retryTimer = time.AfterFunc(35*time.Millisecond, func() {
 		c.mu.RLock()
 		_, stillPending := c.pendingSets[seq]
@@ -933,6 +938,41 @@ func (c *Coordinator) InitiatePairing(peerIP string, isReply bool) error {
 	return nil
 }
 
+// shouldApplyIncomingLanguage mirrors Swift's RemoteStateSyncPolicy so stale async
+// .state, delayed .pong, or out-of-order older .ack packets cannot overwrite an
+// optimistic or newer target language (both while a newer .set is in flight and
+// after a newer .ack has already completed and been removed from pendingSets).
+func shouldApplyIncomingLanguage(cmd core.WireCommand, hasPendingSwitch bool, replyToSeq *uint64, latestSwitchSeq uint64) bool {
+	switch cmd {
+	case core.CmdState, core.CmdPong:
+		return !hasPendingSwitch
+	case core.CmdAck:
+		if latestSwitchSeq > 0 {
+			if replyToSeq == nil {
+				return false
+			}
+			return *replyToSeq >= latestSwitchSeq
+		}
+		return true
+	default:
+		return !hasPendingSwitch
+	}
+}
+
+func (c *Coordinator) latestPendingSetSeqLocked(srcIP string) (uint64, bool) {
+	var maxSeq uint64
+	found := false
+	for _, req := range c.pendingSets {
+		if req.targetIP == srcIP {
+			if !found || req.seq > maxSeq {
+				maxSeq = req.seq
+				found = true
+			}
+		}
+	}
+	return maxSeq, found
+}
+
 // MARK: - Incoming Packet Handler
 
 func (c *Coordinator) handleIncomingPacket(in netudp.IncomingPacket) {
@@ -955,6 +995,8 @@ func (c *Coordinator) handleIncomingPacket(in netudp.IncomingPacket) {
 	}
 
 	// Only update saved peer IP/OS & reachable state after constant-time HMAC verification succeeds!
+	// Never mutate CurrentLanguage here — each validated command branch (CmdPong, CmdState, CmdAck)
+	// updates language ONLY after request/nonce matching and shouldApplyIncomingLanguage checks succeed.
 	if in.Packet.Authenticated {
 		ipToUpdate := ""
 		if core.IsTailscaleIP(srcIP) {
@@ -976,10 +1018,6 @@ func (c *Coordinator) handleIncomingPacket(in netudp.IncomingPacket) {
 		st.IP = srcIP
 		st.DaemonReachable = true
 		st.LastSeenAt = time.Now()
-		if msg.CurrentLanguage != "" {
-			st.CurrentLanguage = msg.CurrentLanguage
-			c.lastKnownLangByIP[srcIP] = msg.CurrentLanguage
-		}
 		c.peerStates[srcIP] = st
 		c.mu.Unlock()
 		c.notifyUI()
@@ -1041,18 +1079,22 @@ func (c *Coordinator) handleIncomingPacket(in netudp.IncomingPacket) {
 		if host == "" {
 			host = srcIP
 		}
-		c.lastKnownLangByIP[srcIP] = lang
-		c.peerStates[srcIP] = core.RemotePeerRuntimeState{
-			PeerID:          msg.SenderDeviceID,
-			HostName:        host,
-			IP:              srcIP,
-			DaemonReachable: true,
-			LastRTTMs:       rtt,
-			HasRTT:          true,
-			CurrentLanguage: lang,
-			CurrentSourceID: msg.SourceID,
-			LastSeenAt:      time.Now(),
+		latestSeq, hasPendingSwitch := c.latestPendingSetSeqLocked(srcIP)
+		canApplyLang := shouldApplyIncomingLanguage(core.CmdPong, hasPendingSwitch, msg.ReplyToSeq, latestSeq)
+		st := c.peerStates[srcIP]
+		st.PeerID = msg.SenderDeviceID
+		st.HostName = host
+		st.IP = srcIP
+		st.DaemonReachable = true
+		st.LastRTTMs = rtt
+		st.HasRTT = true
+		st.LastSeenAt = time.Now()
+		if canApplyLang {
+			c.lastKnownLangByIP[srcIP] = lang
+			st.CurrentLanguage = lang
+			st.CurrentSourceID = msg.SourceID
 		}
+		c.peerStates[srcIP] = st
 		c.mu.Unlock()
 
 		pending.ch <- pingReply{res: PingResult{Host: host, RTTMs: rtt, Lang: lang}}
@@ -1089,6 +1131,12 @@ func (c *Coordinator) handleIncomingPacket(in netudp.IncomingPacket) {
 			host = srcIP
 		}
 		c.mu.Lock()
+		for _, req := range c.pendingSets {
+			if req.targetIP == srcIP {
+				c.mu.Unlock()
+				return
+			}
+		}
 		c.lastKnownLangByIP[srcIP] = msg.CurrentLanguage
 		st := c.peerStates[srcIP]
 		st.PeerID = msg.SenderDeviceID
@@ -1150,22 +1198,34 @@ func (c *Coordinator) handleIncomingPacket(in netudp.IncomingPacket) {
 		if host == "" {
 			host = req.targetHost
 		}
-		c.lastKnownLangByIP[srcIP] = resLang
-		c.peerStates[srcIP] = core.RemotePeerRuntimeState{
-			PeerID:          msg.SenderDeviceID,
-			HostName:        host,
-			IP:              srcIP,
-			DaemonReachable: true,
-			LastRTTMs:       rtt,
-			HasRTT:          true,
-			CurrentLanguage: resLang,
-			CurrentSourceID: msg.SourceID,
-			LastSeenAt:      time.Now(),
+		remainingLatestSeq, hasRemainingPending := c.latestPendingSetSeqLocked(srcIP)
+		latestSwitchSeq := c.latestOutboundSetSeqByIP[srcIP]
+		if remainingLatestSeq > latestSwitchSeq {
+			latestSwitchSeq = remainingLatestSeq
 		}
+		canApplyAckLang := shouldApplyIncomingLanguage(core.CmdAck, hasRemainingPending, msg.ReplyToSeq, latestSwitchSeq)
+		st := c.peerStates[srcIP]
+		st.PeerID = msg.SenderDeviceID
+		st.HostName = host
+		st.IP = srcIP
+		st.DaemonReachable = true
+		st.LastRTTMs = rtt
+		st.HasRTT = true
+		st.LastSeenAt = time.Now()
+		if canApplyAckLang {
+			c.lastKnownLangByIP[srcIP] = resLang
+			st.CurrentLanguage = resLang
+			st.CurrentSourceID = msg.SourceID
+		}
+		c.peerStates[srcIP] = st
 		noticeFn := c.OnStatusNotice
 		c.mu.Unlock()
 		if !ackOK && noticeFn != nil {
-			noticeFn(fmt.Sprintf("⚠ %s 한영 전환 실패 (상대 기기 권한/잠금 화면 확인)", host))
+			if msg.SourceID == "zombie-korean-layout" {
+				noticeFn(fmt.Sprintf("⚠ %s 한글 레이아웃 미동기화 (상대 앱 창 클릭 후 재시도)", host))
+			} else {
+				noticeFn(fmt.Sprintf("⚠ %s 한영 전환 실패 (상대 기기 권한/잠금 화면 확인)", host))
+			}
 		}
 		c.notifyUI()
 

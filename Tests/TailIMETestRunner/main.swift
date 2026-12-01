@@ -871,6 +871,215 @@ runTest("InputSwitchPathPolicy prefers direct TSM over fragile TextInputSwitcher
     try expectEqual(holdTracker.pendingGeneration, 0)
 }
 
+runTest("KoreanLayoutHealthPolicy, RemoteStateSyncPolicy, disabled Karabiner rules, and HID-bypassed modifier-tap fallback (v1.1.2)") {
+    // 1. Zombie Korean layout & detached KIM_Extension decomposed-Jamo detection
+    try expectEqual(
+        KoreanLayoutHealthPolicy.isZombieKorean(
+            inputSourceID: "com.apple.inputmethod.Korean.2SetKorean",
+            layoutID: "com.apple.keylayout.ABC"
+        ),
+        true
+    )
+    try expectEqual(
+        KoreanLayoutHealthPolicy.isZombieKorean(
+            inputSourceID: "com.apple.inputmethod.Korean.2SetKorean",
+            layoutID: "com.apple.keylayout.2SetHangul"
+        ),
+        false
+    )
+    try expectEqual(
+        KoreanLayoutHealthPolicy.isZombieKorean(
+            inputSourceID: "com.apple.inputmethod.Korean.GongjinCheongRomaja",
+            layoutID: "com.apple.keylayout.ABC"
+        ),
+        false
+    )
+    try expectEqual(
+        KoreanLayoutHealthPolicy.needsKoreanActivationHeal(
+            inputSourceID: "com.apple.inputmethod.Korean.2SetKorean",
+            layoutID: "com.apple.keylayout.2SetHangul",
+            wasPreviouslyKorean: false,
+            overrideChanged: false,
+            frontmostPID: 5383,
+            verifiedKoreanPID: 476
+        ),
+        true
+    )
+    try expectEqual(
+        KoreanLayoutHealthPolicy.needsKoreanActivationHeal(
+            inputSourceID: "com.apple.inputmethod.Korean.2SetKorean",
+            layoutID: "com.apple.keylayout.2SetHangul",
+            wasPreviouslyKorean: false,
+            overrideChanged: true,
+            frontmostPID: 5383,
+            verifiedKoreanPID: 476
+        ),
+        false
+    )
+    try expectEqual(
+        KoreanLayoutHealthPolicy.needsKoreanActivationHeal(
+            inputSourceID: "com.apple.inputmethod.Korean.2SetKorean",
+            layoutID: "com.apple.keylayout.2SetHangul",
+            wasPreviouslyKorean: false,
+            overrideChanged: false,
+            frontmostPID: 476,
+            verifiedKoreanPID: 476
+        ),
+        false
+    )
+    try expectEqual(
+        KoreanLayoutHealthPolicy.needsKoreanActivationHeal(
+            inputSourceID: "com.apple.inputmethod.Korean.2SetKorean",
+            layoutID: "com.apple.keylayout.2SetHangul",
+            wasPreviouslyKorean: true,
+            overrideChanged: false,
+            frontmostPID: 5383,
+            verifiedKoreanPID: 476
+        ),
+        false
+    )
+    // Forced activation verification (e.g. remote .set(.korean)) MUST still heal detached KIM_Extension
+    // on an unverified app even if macOS already reported Korean globally!
+    try expectEqual(
+        KoreanLayoutHealthPolicy.needsKoreanActivationHeal(
+            inputSourceID: "com.apple.inputmethod.Korean.2SetKorean",
+            layoutID: "com.apple.keylayout.2SetHangul",
+            wasPreviouslyKorean: true,
+            overrideChanged: false,
+            frontmostPID: 5383,
+            verifiedKoreanPID: 476,
+            forceVerifyActivation: true
+        ),
+        true
+    )
+
+    // 2. RemoteStateSyncPolicy protects optimistic target from .state, delayed .pong, and older .ack while newer .set is in flight
+    try expectEqual(
+        RemoteStateSyncPolicy.shouldApplyIncomingLanguage(command: .state, hasPendingSwitchForPeer: true),
+        false
+    )
+    try expectEqual(
+        RemoteStateSyncPolicy.shouldApplyIncomingLanguage(command: .state, hasPendingSwitchForPeer: false),
+        true
+    )
+    try expectEqual(
+        RemoteStateSyncPolicy.shouldApplyIncomingLanguage(command: .pong, hasPendingSwitchForPeer: true),
+        false
+    )
+    try expectEqual(
+        RemoteStateSyncPolicy.shouldApplyIncomingLanguage(command: .pong, hasPendingSwitchForPeer: false),
+        true
+    )
+    try expectEqual(
+        RemoteStateSyncPolicy.shouldApplyIncomingLanguage(
+            command: .ack,
+            hasPendingSwitchForPeer: true,
+            replyToSeq: 10,
+            latestSwitchSeqForPeer: 11
+        ),
+        false
+    )
+    // Even after newer seq 11 has already been ACKed and removed from pendingRequests,
+    // an older out-of-order ACK for seq 10 must STILL be rejected!
+    try expectEqual(
+        RemoteStateSyncPolicy.shouldApplyIncomingLanguage(
+            command: .ack,
+            hasPendingSwitchForPeer: false,
+            replyToSeq: 10,
+            latestSwitchSeqForPeer: 11
+        ),
+        false
+    )
+    try expectEqual(
+        RemoteStateSyncPolicy.shouldApplyIncomingLanguage(
+            command: .ack,
+            hasPendingSwitchForPeer: true,
+            replyToSeq: 11,
+            latestSwitchSeqForPeer: 11
+        ),
+        true
+    )
+    try expectEqual(
+        RemoteStateSyncPolicy.shouldApplyIncomingLanguage(
+            command: .ack,
+            hasPendingSwitchForPeer: false,
+            replyToSeq: 11,
+            latestSwitchSeqForPeer: 11
+        ),
+        true
+    )
+    try expectEqual(
+        RemoteStateSyncPolicy.shouldApplyIncomingLanguage(command: .ack, hasPendingSwitchForPeer: false),
+        true
+    )
+
+    // HoldGate with discardOnAutoFlush=true discards buffered typing on timeout while preserving safe releases
+    var healGate = HoldGate<String>(maxBufferedEvents: 64)
+    _ = healGate.arm(now: 100.0, maxDuration: 0.220, discardOnAutoFlush: true)
+    _ = healGate.enqueueIfArmed("priorUp", kind: .keyUp, keyCode: 11, now: 100.010)
+    _ = healGate.enqueueIfArmed("aDown", kind: .keyDown, keyCode: 0, now: 100.020)
+    let timeoutRes = healGate.enqueueIfArmed("bDown", kind: .keyDown, keyCode: 1, now: 100.250)
+    try expectEqual(timeoutRes.overflowFlush, ["priorUp"])
+
+    // 3. KarabinerConfigParser skips disabled rules/manipulators and detects Right Option -> F19
+    let karabinerJSON = """
+    {
+      "profiles": [
+        {
+          "name": "Custom",
+          "selected": true,
+          "complex_modifications": {
+            "rules": [
+              {
+                "description": "Disabled F13 rule",
+                "enabled": false,
+                "manipulators": [
+                  { "type": "basic", "from": { "key_code": "right_command" }, "to": [{ "key_code": "f13" }] }
+                ]
+              },
+              {
+                "description": "Right Option -> F19",
+                "enabled": true,
+                "manipulators": [
+                  { "type": "basic", "from": { "key_code": "right_option" }, "to_if_alone": [{ "key_code": "f19" }] },
+                  { "type": "basic", "enabled": false, "from": { "key_code": "right_control" }, "to": [{ "key_code": "f14" }] }
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    }
+    """
+    let parsed = KarabinerConfigParser.parse(data: Data(karabinerJSON.utf8))
+    let codes = Set(parsed.detectedTriggers.map(\.keyCode))
+    try expect(codes.contains(VirtualKeyCode.f19))
+    try expect(!codes.contains(VirtualKeyCode.f13))
+    try expect(!codes.contains(VirtualKeyCode.f14))
+
+    // 4. TriggerResolver adds modifier-tap fallback when HID remap is bypassed & Karabiner has no switch rule
+    var optSettings = AppSettings()
+    optSettings.optionalHIDRemapEnabled = true
+    optSettings.optionalHIDSourceUsage = HIDKeyUsage.rightOption
+    let emptyHotkeys = InputSourceHotkeysSnapshot(
+        previousSource: nil, nextSource: nil, capsLockSwitchesToABC: false, fnKeyChangesInputSource: false
+    )
+    let emptyKarabiner = KarabinerDiscoveryResult(profileName: nil, detectedTriggers: [])
+    let bypassed = TriggerResolver.resolveActiveTriggers(
+        settings: optSettings, systemHotkeys: emptyHotkeys, karabiner: emptyKarabiner, hidRemapActive: false
+    )
+    try expect(bypassed.contains { $0.keyCode == VirtualKeyCode.rightOption && $0.kind == .modifierTap })
+    let activeHID = TriggerResolver.resolveActiveTriggers(
+        settings: optSettings, systemHotkeys: emptyHotkeys, karabiner: emptyKarabiner, hidRemapActive: true
+    )
+    try expect(!activeHID.contains { $0.keyCode == VirtualKeyCode.rightOption && $0.kind == .modifierTap })
+    let withKarF19 = TriggerResolver.resolveActiveTriggers(
+        settings: optSettings, systemHotkeys: emptyHotkeys, karabiner: parsed, hidRemapActive: false
+    )
+    try expect(withKarF19.contains { $0.keyCode == VirtualKeyCode.f19 })
+    try expect(!withKarF19.contains { $0.keyCode == VirtualKeyCode.rightOption && $0.kind == .modifierTap })
+}
+
 // MARK: - 4. Remote Resolver, Tailscale, SocketInspector & CSystemBridge
 
 print("\nSuite 4: Remote Resolver, Tailscale, Sockets & Live CSystemBridge")
